@@ -1,0 +1,569 @@
+workflows:
+  build-fc27-ios:
+    name: EA SPORTS FC 27 iOS Big Update (1.8d.310c VH + CustomTouch VN + PS5 Color + Ultra HDR)
+    instance_type: mac_mini_m2
+    max_build_duration: 120
+    environment:
+      groups:
+        - fc27_secrets
+      vars:
+        # Ngôn ngữ mặc định trong game ("en" để khớp gói Việt hóa 1.8d.310c)
+        GAME_LANG: "en"
+        # Đặt "1" nếu cậu đã có romfs.img 31.73 GB cũ trên máy và chỉ muốn upload mỗi file .ipa (~150 MB)
+        SKIP_ROMFS_UPLOAD: "1"
+      xcode: 27.0
+    scripts:
+      - name: 1. Free Disk Space (Target > 190 GB)
+        script: |
+          set -euo pipefail
+          df -h /
+          rm -rf "${ANDROID_SDK_ROOT:-/usr/local/share/android-sdk}" "$HOME/Library/Android" || true
+          xcrun simctl runtime delete all || true
+          rm -rf "$HOME/Library/Caches/"* "$HOME/Library/Developer/Xcode/DerivedData/"* || true
+          brew cleanup --prune=all || true
+          df -h /
+
+      - name: 2. Install & Verify All Build Tools (Fail-Fast)
+        script: |
+          set -euo pipefail
+          if ! xcrun -sdk macosx metal --version >/dev/null 2>&1; then
+            echo "Downloading Xcode MetalToolchain..."
+            xcodebuild -downloadComponent MetalToolchain || true
+            sleep 3
+          fi
+          if ! xcrun -sdk macosx metal --version >/dev/null 2>&1; then
+            echo "MetalToolchain not auto-mounted; installing Metal.xctoolchain from DMG..."
+            DMG=$(find /System/Library/AssetsV2/com_apple_MobileAsset_MetalToolchain -name "*.dmg" 2>/dev/null | head -n 1 || true)
+            if [ -n "$DMG" ]; then
+              mkdir -p /tmp/metal_mnt
+              hdiutil attach -nobrowse -readonly "$DMG" -mountpoint /tmp/metal_mnt
+              TC=$(find /tmp/metal_mnt -maxdepth 3 -name "Metal.xctoolchain" -type d | head -n 1 || true)
+              if [ -n "$TC" ]; then
+                sudo mkdir -p /Library/Developer/Toolchains
+                sudo rm -rf /Library/Developer/Toolchains/Metal.xctoolchain
+                sudo cp -R "$TC" /Library/Developer/Toolchains/Metal.xctoolchain
+              fi
+              hdiutil detach /tmp/metal_mnt || true
+            fi
+            sudo xcodebuild -runFirstLaunch || true
+          fi
+          xcrun -sdk macosx metal --version
+          xcrun -sdk iphoneos metal --version
+
+          brew install xcodegen zstd spirv-cross glslang unar sevenzip || true
+          for tool in xcodegen zstd spirv-cross glslangValidator unar 7zz; do
+            command -v "$tool" >/dev/null 2>&1 || { echo "ERROR: Missing required tool: $tool"; exit 1; }
+          done
+
+          curl -sSL https://dot.net/v1/dotnet-install.sh -o /tmp/dotnet-install.sh
+          chmod +x /tmp/dotnet-install.sh
+          /tmp/dotnet-install.sh --channel 10.0 --architecture arm64 --install-dir "$HOME/.dotnet"
+          /tmp/dotnet-install.sh --channel 10.0 --runtime dotnet --architecture x64 --install-dir "$HOME/.dotnet-x64"
+
+          python3 -m venv "$CM_BUILD_DIR/.venv"
+          source "$CM_BUILD_DIR/.venv/bin/activate"
+          pip install --no-cache-dir --upgrade pip
+          pip install --no-cache-dir \
+            uv lz4 "capstone>=5,<6" fonttools nsz zbic pycryptodome zstandard pillow \
+            requests gdown "backports.zstd; python_version < '3.14'"
+
+      - name: 3. Sync LNPANDY/NX2Apple Engine (<15 Pro Support) & Download Files
+        script: |
+          set -euo pipefail
+          source "$CM_BUILD_DIR/.venv/bin/activate"
+
+          git clone --depth 1 https://github.com/LNPANDY/NX2Apple.git "$CM_BUILD_DIR/nx2apple"
+          (cd "$CM_BUILD_DIR/nx2apple" && python3 tools/engine.py sync)
+          ENGINE_DIR="$CM_BUILD_DIR/nx2apple/engine"
+          git clone --depth 1 https://github.com/sacoc96/NX2Apple-FC27.git "$CM_BUILD_DIR/fc27_ref" || true
+
+          git clone --depth 1 https://github.com/ltsdw/gofile-downloader.git "$CM_BUILD_DIR/gf_dl"
+          find "$ENGINE_DIR" \( -name "*.sh" -o -name "dmsh_xlate" -o -name "spirv-cross" -o -name "nx_extract" \) -exec chmod +x {} + || true
+
+          if [ ! -f "$ENGINE_DIR/dm/gfx/tools/frostbite.py" ] || [ ! -d "$ENGINE_DIR/dm/games/0100C49025D3E000" ]; then
+            echo "ERROR: Engine missing frostbite.py or 0100C49025D3E000 profile!"
+            exit 1
+          fi
+
+          GAME_DIR="$CM_BUILD_DIR/game_nsp"
+          KEYS_DIR="$CM_BUILD_DIR/keys"
+          VH_DL_DIR="$CM_BUILD_DIR/vh_dl"
+          VH_DIR="$CM_BUILD_DIR/vh_extracted"
+          SQUAD_DL_DIR="$CM_BUILD_DIR/squad_dl"
+          SQUAD_DIR="$CM_BUILD_DIR/squad_extracted"
+          BG_DIR="$CM_BUILD_DIR/bg_dl"
+          mkdir -p "$GAME_DIR" "$KEYS_DIR" "$VH_DL_DIR" "$VH_DIR" "$SQUAD_DL_DIR" "$SQUAD_DIR" "$BG_DIR"
+
+          cat << 'GF_HELPER_EOF' > /tmp/gf_dl.py
+          import json
+          import os
+          import re
+          import subprocess
+          import sys
+          import requests
+
+          STATE_FILE = "/tmp/gf_guest_state.json"
+          UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+
+          def get_guest_state():
+              if os.path.isfile(STATE_FILE):
+                  with open(STATE_FILE, "r", encoding="utf-8") as f:
+                      return json.load(f)
+              r = requests.post(
+                  "https://api.gofile.io/accounts",
+                  headers={"User-Agent": UA, "Origin": "https://gofile.io", "Referer": "https://gofile.io/"},
+                  timeout=30,
+              )
+              token = r.json().get("data", {}).get("token", "")
+              wt = "4fd6sg89d7s6"
+              try:
+                  txt = requests.get("https://gofile.io/dist/js/config.js", headers={"User-Agent": UA}, timeout=20).text
+                  m = re.search(r'wt\s*[:=]\s*["\']([^"\']+)["\']', txt)
+                  if m:
+                      wt = m.group(1)
+              except Exception:
+                  pass
+              state = {"token": token, "wt": wt}
+              with open(STATE_FILE, "w", encoding="utf-8") as f:
+                  json.dump(state, f)
+              print(f"Gofile Guest Token ready (len={len(token)}), wt={wt}", flush=True)
+              return state
+
+          def main():
+              url, out_dir = sys.argv[1], sys.argv[2]
+              cid = url.rstrip("/").split("/")[-1].split("?")[0]
+              state = get_guest_state()
+              token, wt = state["token"], state["wt"]
+              hdrs = {
+                  "User-Agent": UA,
+                  "X-Website-Token": wt,
+                  "Referer": "https://gofile.io/",
+                  "Origin": "https://gofile.io",
+                  "Accept": "*/*",
+              }
+              if token:
+                  hdrs["Authorization"] = f"Bearer {token}"
+              r = requests.get(f"https://api.gofile.io/contents/{cid}?wt={wt}", headers=hdrs, timeout=30)
+              j = r.json()
+              if j.get("status") != "ok":
+                  raise SystemExit(f"Gofile Guest API error for {cid}: {j}")
+              children = j.get("data", {}).get("children", {})
+              if not children:
+                  raise SystemExit(f"Gofile folder {cid} is empty!")
+              os.makedirs(out_dir, exist_ok=True)
+              for item in children.values():
+                  if item.get("type") != "file":
+                      continue
+                  name = item.get("name", "file.bin")
+                  link = item.get("link", "")
+                  if not link:
+                      continue
+                  dst = os.path.join(out_dir, name)
+                  print(f"Downloading {name} via curl --http1.1 (Gofile Guest)...", flush=True)
+                  cmd = [
+                      "curl", "-fL", "--http1.1", "--retry", "5", "--retry-delay", "5", "--connect-timeout", "30",
+                      "-H", f"User-Agent: {UA}",
+                      "-H", "Referer: https://gofile.io/",
+                      "-H", "Origin: https://gofile.io",
+                      "-H", f"Cookie: accountToken={token}",
+                      "-o", dst, link,
+                  ]
+                  subprocess.run(cmd, check=True)
+                  if not os.path.isfile(dst) or os.path.getsize(dst) == 0:
+                      raise SystemExit(f"Downloaded file {name} is empty!")
+
+          if __name__ == "__main__":
+              main()
+          GF_HELPER_EOF
+
+          cat << 'GDRIVE_API_EOF' > /tmp/gdrive_api_dl.py
+          import os, re, subprocess, sys, urllib.parse, requests
+
+          def dl_file(fid, out_dir, token):
+              hdrs = {"Authorization": f"Bearer {token}"}
+              meta = requests.get(
+                  f"https://www.googleapis.com/drive/v3/files/{fid}?fields=name,size,mimeType&supportsAllDrives=true",
+                  headers=hdrs,
+                  timeout=30,
+              )
+              if meta.status_code != 200:
+                  raise SystemExit(f"Drive API meta error ({meta.status_code}) for {fid}: {meta.text[:300]}")
+              j = meta.json()
+              name = j.get("name") or f"{fid}.bin"
+              size_b = int(j.get("size") or 0)
+              os.makedirs(out_dir, exist_ok=True)
+              dst = os.path.join(out_dir, name)
+              print(f"  [Drive API] Downloading {name} ({size_b/1048576:.1f} MB)...", flush=True)
+              url = f"https://www.googleapis.com/drive/v3/files/{fid}?alt=media&supportsAllDrives=true"
+              cmd = [
+                  "curl", "-fSL", "--retry", "5", "--retry-delay", "5", "--connect-timeout", "30",
+                  "-H", f"Authorization: Bearer {token}",
+                  "-o", dst, url,
+              ]
+              subprocess.run(cmd, check=True)
+              if not os.path.isfile(dst) or os.path.getsize(dst) == 0:
+                  raise SystemExit(f"Downloaded file {name} is empty!")
+
+          def dl_folder(folder_id, out_dir, token):
+              hdrs = {"Authorization": f"Bearer {token}"}
+              q = urllib.parse.quote(f"'{folder_id}' in parents and trashed = false")
+              page_token = ""
+              count = 0
+              while True:
+                  u = (
+                      f"https://www.googleapis.com/drive/v3/files?q={q}"
+                      f"&fields=nextPageToken,files(id,name,mimeType)&pageSize=100"
+                      f"&supportsAllDrives=true&includeItemsFromAllDrives=true"
+                  )
+                  if page_token:
+                      u += f"&pageToken={urllib.parse.quote(page_token)}"
+                  r = requests.get(u, headers=hdrs, timeout=30)
+                  if r.status_code != 200:
+                      raise SystemExit(f"Drive API folder list error ({r.status_code}): {r.text[:300]}")
+                  data = r.json()
+                  for f in data.get("files", []):
+                      if f.get("mimeType") == "application/vnd.google-apps.folder":
+                          continue
+                      dl_file(f["id"], out_dir, token)
+                      count += 1
+                  page_token = data.get("nextPageToken", "")
+                  if not page_token:
+                      break
+              if count == 0:
+                  raise SystemExit(f"Drive folder {folder_id} is empty or inaccessible!")
+
+          def main():
+              url, out_dir = sys.argv[1], sys.argv[2]
+              token = os.environ.get("GDRIVE_ACCESS_TOKEN", "").strip()
+              if not token:
+                  raise SystemExit("GDRIVE_ACCESS_TOKEN is empty!")
+              m_folder = re.search(r"/folders/([^/?#]+)", url)
+              if m_folder:
+                  dl_folder(m_folder.group(1), out_dir, token)
+                  return
+              m_file = re.search(r"/file/d/([^/?#]+)|[?&]id=([^&#]+)", url)
+              if not m_file:
+                  raise SystemExit(f"Cannot extract Drive ID from: {url}")
+              fid = m_file.group(1) or m_file.group(2)
+              dl_file(fid, out_dir, token)
+
+          if __name__ == "__main__":
+              main()
+          GDRIVE_API_EOF
+
+          download_one_url() {
+            local url="$1"
+            local out_dir="$2"
+            mkdir -p "$out_dir"
+            if [[ "$url" == *"gofile.io/d/"* ]]; then
+              python3 /tmp/gf_dl.py "$url" "$out_dir" || \
+                (cd "$CM_BUILD_DIR/gf_dl" && env -u GF_TOKEN GF_DOWNLOAD_DIR="$out_dir" uv run gofile-downloader.py "$url")
+            elif [[ "$url" == *"drive.google.com"* ]] && [ -n "${GDRIVE_ACCESS_TOKEN:-}" ]; then
+              python3 /tmp/gdrive_api_dl.py "$url" "$out_dir"
+            elif [[ "$url" == *"drive.google.com/drive/folders/"* ]]; then
+              echo "  [gdown folder] -> $out_dir"
+              gdown -q --folder --retries 5 "$url" -O "$out_dir/" 2>&1
+            elif [[ "$url" == *"drive.google.com"* ]]; then
+              local gid
+              gid=$(python3 -c 'import re,sys; u=sys.argv[1]; m=re.search(r"/file/d/([^/?#]+)|[?&]id=([^&#]+)", u); print((m.group(1) or m.group(2)) if m else "")' "$url")
+              if [ -n "$gid" ]; then
+                url="https://drive.google.com/uc?id=${gid}"
+              fi
+              echo "  [gdown file] -> $out_dir (id=${gid:-raw})"
+              gdown -q --retries 5 "$url" -O "$out_dir/" 2>&1
+            else
+              local fname
+              fname=$(basename "${url%%\?*}")
+              [ -n "$fname" ] || fname="downloaded_file"
+              echo "  [curl] -> $out_dir/$fname"
+              curl -fSL --http1.1 --retry 5 --retry-delay 5 "$url" -o "$out_dir/$fname" 2>&1
+            fi
+            echo "  [OK] $(ls -lh "$out_dir" | tail -n +2 | tr '\n' ' ')"
+          }
+
+          download_multi() {
+            local urls="$1"
+            local out_dir="$2"
+            local IFS=$' ,\n\t'
+            for u in $urls; do
+              [ -n "$u" ] && download_one_url "$u" "$out_dir"
+            done
+          }
+
+          extract_archives() {
+            local src_dir="$1"
+            local dst_dir="$2"
+            mkdir -p "$dst_dir"
+            find "$src_dir" -mindepth 2 -type f -exec mv -f {} "$src_dir/" \; 2>/dev/null || true
+
+            local PASS_ARGS=()
+            if [ -n "${ARCHIVE_PASS:-}" ]; then
+              PASS_ARGS=(-p "$ARCHIVE_PASS")
+            fi
+
+            local PART1
+            PART1=$(find "$src_dir" -maxdepth 1 -type f \( -iname "*.part1.rar" -o -iname "*.part01.rar" -o -iname "*.part001.rar" \) | head -n 1 || true)
+            if [ -n "$PART1" ]; then
+              echo "Extracting multi-part RAR: $(basename "$PART1")"
+              unar -force-overwrite ${PASS_ARGS[@]+"${PASS_ARGS[@]}"} -output-directory "$dst_dir" "$PART1"
+              return 0
+            fi
+
+            local RARF
+            RARF=$(find "$src_dir" -maxdepth 1 -type f -iname "*.rar" | head -n 1 || true)
+            if [ -n "$RARF" ]; then
+              echo "Extracting RAR: $(basename "$RARF")"
+              unar -force-overwrite ${PASS_ARGS[@]+"${PASS_ARGS[@]}"} -output-directory "$dst_dir" "$RARF"
+              return 0
+            fi
+
+            local ARCH
+            ARCH=$(find "$src_dir" -maxdepth 1 -type f \( -iname "*.zip" -o -iname "*.7z" -o -iname "*.001" \) | head -n 1 || true)
+            if [ -n "$ARCH" ]; then
+              local MAGIC
+              MAGIC=$(LC_ALL=C head -c 4 "$ARCH" 2>/dev/null || true)
+              if [ "$MAGIC" = "Rar!" ]; then
+                echo "Detected RAR archive disguised as $(basename "$ARCH") -> extracting with unar..."
+                unar -force-overwrite ${PASS_ARGS[@]+"${PASS_ARGS[@]}"} -output-directory "$dst_dir" "$ARCH"
+                return 0
+              fi
+              echo "Extracting archive: $(basename "$ARCH")"
+              if [ -n "${ARCHIVE_PASS:-}" ]; then
+                7zz x -y "-p${ARCHIVE_PASS}" "-o${dst_dir}" "$ARCH" || \
+                  unar -force-overwrite ${PASS_ARGS[@]+"${PASS_ARGS[@]}"} -output-directory "$dst_dir" "$ARCH"
+              else
+                7zz x -y "-o${dst_dir}" "$ARCH" || \
+                  unar -force-overwrite -output-directory "$dst_dir" "$ARCH"
+              fi
+              return 0
+            fi
+
+            cp -R "$src_dir/"* "$dst_dir/" 2>/dev/null || true
+          }
+
+          if [ -z "${BASE_URL:-}" ] || [ -z "${UPDATE_URL:-}" ] || [ -z "${KEYS_URL:-}" ]; then
+            echo "ERROR: BASE_URL, UPDATE_URL (1.8d.310c / v393216), and KEYS_URL must be set in fc27_secrets."
+            exit 1
+          fi
+
+          # Tải tuần tự từng gói (tránh bị Gofile rate-limit khi mở 4-5 luồng cùng lúc)
+          echo "Downloading prod.keys..."
+          download_multi "$KEYS_URL" "$KEYS_DIR"
+
+          echo "Downloading Base..."
+          download_multi "$BASE_URL" "$GAME_DIR/base_dl"
+
+          echo "Downloading Update 1.8d.310c..."
+          download_multi "$UPDATE_URL" "$GAME_DIR/upd_dl"
+
+          if [ -n "${VH_URL:-}" ]; then
+            echo "Downloading Vietnamese patch (VH_URL)..."
+            download_multi "$VH_URL" "$VH_DL_DIR"
+          fi
+
+          if [ -n "${SQUAD_SAVE_URL:-}" ]; then
+            echo "Downloading Squad Save (SQUAD_SAVE_URL)..."
+            download_multi "$SQUAD_SAVE_URL" "$SQUAD_DL_DIR"
+          fi
+
+          if [ -n "${DLC_URL:-}" ]; then
+            echo "Downloading optional DLC..."
+            download_multi "$DLC_URL" "$GAME_DIR/dlc_dl"
+          fi
+          if [ -n "${BG_IMAGE_URL:-}" ]; then
+            echo "Downloading custom launcher background..."
+            download_multi "$BG_IMAGE_URL" "$BG_DIR"
+          fi
+
+          for sub in base_dl upd_dl dlc_dl; do
+            if [ -d "$GAME_DIR/$sub" ]; then
+              if find "$GAME_DIR/$sub" -type f \( -iname "*.rar" -o -iname "*.zip" -o -iname "*.7z" -o -iname "*.001" \) | grep -q .; then
+                extract_archives "$GAME_DIR/$sub" "$GAME_DIR/${sub}_ext"
+                rm -rf "$GAME_DIR/$sub"
+              fi
+            fi
+          done
+
+          find "$GAME_DIR" -mindepth 2 -type f \( -iname "*.nsp" -o -iname "*.nsz" -o -iname "*.xci" \) -exec mv -f {} "$GAME_DIR/" \;
+
+          if [ -n "${VH_URL:-}" ]; then
+            extract_archives "$VH_DL_DIR" "$VH_DIR"
+            rm -rf "$VH_DL_DIR"
+            echo "VH extracted contents:"
+            find "$VH_DIR" -maxdepth 3
+          fi
+
+          if [ -n "${SQUAD_SAVE_URL:-}" ]; then
+            extract_archives "$SQUAD_DL_DIR" "$SQUAD_DIR"
+            rm -rf "$SQUAD_DL_DIR"
+            echo "Squad save extracted contents:"
+            find "$SQUAD_DIR" -maxdepth 3
+          fi
+
+          KEY_FILE=$(find "$KEYS_DIR" -type f ! -name ".*" | head -n 1)
+          if [ -z "$KEY_FILE" ]; then
+            echo "ERROR: prod.keys not found after download!"
+            exit 1
+          fi
+          [ "$KEY_FILE" = "$KEYS_DIR/prod.keys" ] || cp -f "$KEY_FILE" "$KEYS_DIR/prod.keys"
+
+          NSP_COUNT=$(find "$GAME_DIR" -maxdepth 1 -type f \( -iname "*.nsp" -o -iname "*.nsz" -o -iname "*.xci" \) | wc -l | tr -d ' ')
+          if [ "$NSP_COUNT" -eq 0 ]; then
+            echo "ERROR: No .nsp/.nsz/.xci files found in $GAME_DIR after download!"
+            ls -la "$GAME_DIR"
+            exit 1
+          fi
+
+          ls -lh "$GAME_DIR"
+          df -h /
+
+      - name: 4. Apply Miao Glass UI v2, Custom Buttons, Color Filter, VH Hook & Build IPA
+        script: |
+          set -euo pipefail
+          source "$CM_BUILD_DIR/.venv/bin/activate"
+          export DOTNET_ROOT="$HOME/.dotnet"
+          export DOTNET_ROOT_ARM64="$HOME/.dotnet"
+          export DOTNET_ROOT_X64="$HOME/.dotnet-x64"
+          export DOTNET_ROLL_FORWARD=Major
+          export PATH="$HOME/.dotnet:$PATH"
+
+          ENGINE_DIR="$CM_BUILD_DIR/nx2apple/engine"
+          GAME_DIR="$CM_BUILD_DIR/game_nsp"
+          KEYS_FILE="$CM_BUILD_DIR/keys/prod.keys"
+          VH_DIR="$CM_BUILD_DIR/vh_extracted"
+          SQUAD_DIR="$CM_BUILD_DIR/squad_extracted"
+          BG_DIR="$CM_BUILD_DIR/bg_dl"
+          OUT_DIR="$CM_BUILD_DIR/final_out"
+          LOG_DIR="$GAME_DIR/0100C49025D3E000_build/logs"
+          mkdir -p "$OUT_DIR"
+
+          trap 'echo "=== ERROR LOGS ==="; for lf in "$LOG_DIR"/*.log; do [ -f "$lf" ] && echo "--- $lf ---" && tail -n 120 "$lf"; done' ERR
+
+          # 4A. Chạy bộ script Big Update (FC27 Gfx Fix + Launcher v34 + CustomTouch VN + PS5 Color v35)
+          if [ -f "$CM_BUILD_DIR/scripts/miao_fc27_gfx_fix.py" ]; then
+            python3 "$CM_BUILD_DIR/scripts/miao_fc27_gfx_fix.py" --engine-dir "$ENGINE_DIR" --ref-dir "$CM_BUILD_DIR/fc27_ref"
+          fi
+          python3 "$CM_BUILD_DIR/scripts/miao_launcher.py" --engine-dir "$ENGINE_DIR"
+          python3 "$CM_BUILD_DIR/scripts/miao_custom_touch_vn.py" --engine-dir "$ENGINE_DIR"
+          python3 "$CM_BUILD_DIR/scripts/miao_color.py" --engine-dir "$ENGINE_DIR"
+
+          if [ -n "${VH_URL:-}" ]; then
+            python3 "$CM_BUILD_DIR/scripts/miao_apply_vh.py" \
+              --hook-builder "$ENGINE_DIR/scripts/build_ipa_from_nsp.py" \
+              --vh-dir "$VH_DIR" \
+              --engine-dir "$ENGINE_DIR"
+          fi
+
+          # 4B. Full RAM entitlements (cả 15 Pro+ lẫn 14 Pro / 13 Pro 6 GB RAM)
+          cat << 'EOF' > "$CM_BUILD_DIR/ios_entitlements.plist"
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>com.apple.developer.kernel.increased-memory-limit</key>
+            <true/>
+            <key>com.apple.developer.kernel.extended-virtual-addressing</key>
+            <true/>
+          </dict>
+          </plist>
+          EOF
+
+          LANG_ARGS=()
+          if [ "${GAME_LANG:-en}" != "en" ]; then
+            LANG_ARGS=(-l "$GAME_LANG")
+          fi
+
+          cd "$ENGINE_DIR"
+          DM_ENTITLEMENTS="$CM_BUILD_DIR/ios_entitlements.plist" \
+            python3 scripts/build_ipa_from_nsp.py "$GAME_DIR" --platform ios --romfs separate --allow-other-metal -k "$KEYS_FILE" ${LANG_ARGS[@]+"${LANG_ARGS[@]}"}
+
+          # 4C. Di chuyển RomFS.img và IPA ra OUT_DIR trước khi dọn ổ
+          ROMFS_PATH=$(find "$GAME_DIR/0100C49025D3E000_build/extract" -maxdepth 2 -name "RomFS.img" ! -path "*.partial/*" | head -n 1 || true)
+          if [ -z "$ROMFS_PATH" ] || [ ! -f "$ROMFS_PATH" ]; then
+            echo "ERROR: RomFS.img not found after build!"
+            exit 1
+          fi
+          mv -f "$ROMFS_PATH" "$OUT_DIR/romfs.img"
+
+          IPA_PATH=$(find "$GAME_DIR" -maxdepth 2 -name "*.ipa" | head -n 1 || true)
+          if [ -z "$IPA_PATH" ] || [ ! -f "$IPA_PATH" ]; then
+            echo "ERROR: EaSportsFc27.ipa not found after build!"
+            exit 1
+          fi
+          mv -f "$IPA_PATH" "$OUT_DIR/EaSportsFc27.ipa"
+
+          rm -rf "$GAME_DIR" "$VH_DIR"
+
+          # 4D. Đóng gói ảnh nền + Squad + Supabase URL/AnonKey + Bản quyền vào trong .ipa
+          WORK_IPA="$CM_BUILD_DIR/ipa_pack"
+          mkdir -p "$WORK_IPA"
+          unzip -qo "$OUT_DIR/EaSportsFc27.ipa" -d "$WORK_IPA"
+          APP_DIR=$(find "$WORK_IPA/Payload" -maxdepth 1 -name "*.app" -type d | head -n 1)
+
+          if [ -n "$APP_DIR" ]; then
+            PLIST="$APP_DIR/Info.plist"
+            if [ -f "$PLIST" ]; then
+              /usr/libexec/PlistBuddy -c "Set :NSHumanReadableCopyright 'Port by miaomiaocutene'" "$PLIST" 2>/dev/null || \
+              /usr/libexec/PlistBuddy -c "Add :NSHumanReadableCopyright string 'Port by miaomiaocutene'" "$PLIST"
+
+              if [ -n "${SUPABASE_URL:-}" ] && [ -n "${SUPABASE_ANON_KEY:-}" ]; then
+                /usr/libexec/PlistBuddy -c "Set :MiaoSupabaseURL '${SUPABASE_URL}'" "$PLIST" 2>/dev/null || \
+                /usr/libexec/PlistBuddy -c "Add :MiaoSupabaseURL string '${SUPABASE_URL}'" "$PLIST"
+                /usr/libexec/PlistBuddy -c "Set :MiaoSupabaseAnonKey '${SUPABASE_ANON_KEY}'" "$PLIST" 2>/dev/null || \
+                /usr/libexec/PlistBuddy -c "Add :MiaoSupabaseAnonKey string '${SUPABASE_ANON_KEY}'" "$PLIST"
+                echo "Embedded Supabase Email Gate + 10-Min Trial config into Info.plist"
+              fi
+            fi
+
+            if [ -f "$APP_DIR/romfs.id" ]; then
+              echo "=== ROMFS.ID ==="
+              cat "$APP_DIR/romfs.id"
+              echo "================"
+            fi
+
+            BG_FILE=$(find "$BG_DIR" -type f \( -iname "*.jpg" -o -iname "*.jpeg" -o -iname "*.png" \) | head -n 1 || true)
+            if [ -z "$BG_FILE" ]; then
+              for cand in "$CM_BUILD_DIR/assets/launcher_bg.jpg" "$CM_BUILD_DIR/assets/launcher_bg.png" "$CM_BUILD_DIR/assets/miao_bg.jpg" "$CM_BUILD_DIR/assets/miao_bg.png"; do
+                if [ -f "$cand" ]; then
+                  BG_FILE="$cand"
+                  break
+                fi
+              done
+            fi
+            if [ -n "$BG_FILE" ]; then
+              EXT="${BG_FILE##*.}"
+              EXT_LOW=$(echo "$EXT" | tr '[:upper:]' '[:lower:]')
+              [ "$EXT_LOW" = "jpeg" ] && EXT_LOW="jpg"
+              cp -f "$BG_FILE" "$APP_DIR/miao_bg.${EXT_LOW}"
+              echo "Embedded launcher background: miao_bg.${EXT_LOW}"
+            fi
+
+            if [ -n "${SQUAD_SAVE_URL:-}" ] && [ -d "$SQUAD_DIR" ]; then
+              SAVE_SRC=$(find "$SQUAD_DIR" -maxdepth 2 -type d -iname "save" | head -n 1 || true)
+              mkdir -p "$APP_DIR/miao_default_save"
+              if [ -n "$SAVE_SRC" ]; then
+                cp -R "$SAVE_SRC/"* "$APP_DIR/miao_default_save/"
+              else
+                cp -R "$SQUAD_DIR/"* "$APP_DIR/miao_default_save/"
+              fi
+              echo "Embedded Squad transfer save into miao_default_save/ (manual install only):"
+              ls -la "$APP_DIR/miao_default_save"
+            fi
+          fi
+
+          rm -f "$OUT_DIR/EaSportsFc27.ipa"
+          (cd "$WORK_IPA" && zip -qry "$OUT_DIR/EaSportsFc27.ipa" Payload)
+          rm -rf "$WORK_IPA" "$SQUAD_DIR" "$BG_DIR"
+
+          ls -lh "$OUT_DIR/EaSportsFc27.ipa" "$OUT_DIR/romfs.img"
+          df -h /
+
+      - name: 5. Verify Final IPA for Codemagic Artifacts (Skip Gofile)
+        script: |
+          set -euo pipefail
+          OUT_DIR="$CM_BUILD_DIR/final_out"
+          [ -f "$OUT_DIR/EaSportsFc27.ipa" ] || { echo "ERROR: Missing EaSportsFc27.ipa in $OUT_DIR"; exit 1; }
+          ls -lh "$OUT_DIR/EaSportsFc27.ipa"
+          echo "READY: Tải trực tiếp EaSportsFc27.ipa trong mục Artifacts của Codemagic!"
+    artifacts:
+      - final_out/EaSportsFc27.ipa
