@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-miao_launcher.py (v3.4 — Big Update) cho EA SPORTS FC 27 iOS:
+miao_launcher.py (v3.5 — Fix DM_FRAMEGEN toggle) cho EA SPORTS FC 27 iOS:
   1. Ảnh nền Launcher phủ kín 100% (duyệt trong suốt cả UISplitViewController / UINavigationController
      của Launcher) và TỰ GỠ SẠCH khi bấm Chơi ngay vào game (2 viền màn hình game đen tuyền).
   2. Sửa dứt điểm lỗi "Tùy chỉnh thủ công" bị khóa "Set by an env file": khi chọn Preset = 0,
@@ -132,14 +132,14 @@ VAR_VI = {
         "Hiển thị thông số FPS/GPU/RAM của Apple Metal HUD.",
     ),
     "DM_PICTURE_FIT": (
-        "fit=Vừa khung (Fit),fill=Tràn viền (Fill),stretch=Kéo giãn (Stretch)",
-        "fit",
+        None,
+        None,
         "Tỉ lệ hiển thị màn hình",
-        "Chọn Tràn viền (Fill) hoặc Kéo giãn (Stretch) để bỏ viền đen trên iPad/iPhone.",
+        "Chọn Fit (vừa khung), Fill (tràn viền) hoặc Stretch (kéo giãn) trên iPad/iPhone.",
     ),
     "DM_FRAMEGEN": (
-        "0=Tắt,1=Bật (Bù khung hình 30→60 FPS)",
-        "0",
+        None,
+        None,
         "Bù khung hình MetalFX (Framegen)",
         "Nội suy quang học từ 30 lên 60 FPS giúp mát máy hơn (tắt khi đá 60 FPS gốc).",
     ),
@@ -250,9 +250,9 @@ def patch_settings_tsv(engine_dir: Path) -> None:
 
             if var in VAR_VI:
                 choices_vi, default_vi, title_vi, desc_vi = VAR_VI[var]
-                if choices_vi is not None:
+                if choices_vi is not None and parts[1].strip() != "toggle":
                     parts[2] = choices_vi
-                if default_vi is not None:
+                if default_vi is not None and parts[1].strip() != "toggle":
                     parts[3] = default_vi
                 parts[6] = title_vi
                 parts[7] = desc_vi
