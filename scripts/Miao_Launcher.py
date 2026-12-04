@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-miao_launcher.py (v3.5 — Fix DM_FRAMEGEN toggle) cho EA SPORTS FC 27 iOS:
+miao_launcher.py (v3.6 — Fix settings.py needs=DM_PSO_MTL4=1) cho EA SPORTS FC 27 iOS:
   1. Ảnh nền Launcher phủ kín 100% (duyệt trong suốt cả UISplitViewController / UINavigationController
      của Launcher) và TỰ GỠ SẠCH khi bấm Chơi ngay vào game (2 viền màn hình game đen tuyền).
   2. Sửa dứt điểm lỗi "Tùy chỉnh thủ công" bị khóa "Set by an env file": khi chọn Preset = 0,
@@ -236,8 +236,6 @@ def patch_settings_tsv(engine_dir: Path) -> None:
             continue
         parts = ln.split("\t")
         var = parts[0].strip()
-        if var in HIDDEN_CRASH_VARS:
-            continue
         seen.add(var)
 
         if len(parts) >= 8:
@@ -247,6 +245,10 @@ def patch_settings_tsv(engine_dir: Path) -> None:
 
             if var == "DM_NVN_ANISO":
                 parts[4] = "gfxapi:nvn"
+            if var in HIDDEN_CRASH_VARS:
+                # Ẩn hoàn toàn trên iOS nhưng vẫn giữ dòng để `needs=DM_PSO_MTL4=1` của DM_PSO_PREBUILD hợp lệ 100%
+                parts[4] = "platform:macos"
+                parts[3] = "0"
 
             if var in VAR_VI:
                 choices_vi, default_vi, title_vi, desc_vi = VAR_VI[var]
