@@ -861,13 +861,16 @@ private final class MiaoSupporterManager: ObservableObject {
 
     private func hasGameDataOnDevice() -> Bool {
         let fm = FileManager.default
+        let names = ["romfs.img", "RomFS.img", "romfs", "RomFS"]
         if let docs = fm.urls(for: .documentDirectory, in: .userDomainMask).first {
-            if fm.fileExists(atPath: docs.appendingPathComponent("romfs.img").path) { return true }
-            if fm.fileExists(atPath: docs.appendingPathComponent("romfs").path) { return true }
+            for n in names {
+                if fm.fileExists(atPath: docs.appendingPathComponent(n).path) { return true }
+            }
         }
         if let res = Bundle.main.resourceURL {
-            if fm.fileExists(atPath: res.appendingPathComponent("romfs.img").path) { return true }
-            if fm.fileExists(atPath: res.appendingPathComponent("romfs").path) { return true }
+            for n in names {
+                if fm.fileExists(atPath: res.appendingPathComponent(n).path) { return true }
+            }
         }
         return false
     }
@@ -1512,99 +1515,155 @@ private struct MiaoPresetLockModifier: ViewModifier {
 
 
 def patch_launcher_swift(engine_dir: Path) -> None:
-    candidates = [
-        engine_dir / "dm/ios/Sources/Launcher.swift",
-        engine_dir / "dm/app/ios/Launcher.swift",
+    src_dirs = [
+        engine_dir / "dm/ios/Sources",
+        engine_dir / "dm/app/ios",
     ]
-    target = next((p for p in candidates if p.is_file()), None)
+    launcher_files: list[Path] = []
+    seen: set[Path] = set()
+    for d in src_dirs:
+        if not d.is_dir():
+            continue
+        # Ưu tiên LauncherSettings.swift (NX2Apple mới tách Form/List sang đây), rồi Launcher.swift, rồi các Launcher*.swift khác
+        preferred = [d / "LauncherSettings.swift", d / "Launcher.swift"]
+        others = sorted(p for p in d.glob("Launcher*.swift") if p not in preferred)
+        for p in preferred + others:
+            if p.is_file() and p not in seen:
+                launcher_files.append(p)
+                seen.add(p)
+
+    if not launcher_files:
+        raise RuntimeError("Không tìm thấy Launcher.swift / LauncherSettings.swift trong engine!")
+
+    print(f"[LAUNCHER] Quét các file Swift Launcher: {[p.name for p in launcher_files]}")
+
+    for lf in launcher_files:
+        if "MiaoPresetState" in lf.read_text(encoding="utf-8"):
+            print(f"[LAUNCHER] {lf.name} đã được vá v2.4 trước đó.")
+            return
+
+    # 1) Việt hóa các nút/nhãn chuẩn trên tất cả các file Launcher*.swift (an toàn, không đụng nền)
+    ui_replacements = [
+        ('Text("Play")', 'Text("Chơi ngay")'),
+        ('Button("Play"', 'Button("Chơi ngay"'),
+        ('"Version ', '"Phiên bản '),
+        ('"Reset to tested defaults"', '"Đặt lại mặc định đã kiểm thử"'),
+        ('"Cloud saves"', '"Lưu trữ đám mây (iCloud)"'),
+    ]
+    for lf in launcher_files:
+        txt = lf.read_text(encoding="utf-8")
+        new_txt = txt
+        for a, b in ui_replacements:
+            new_txt = new_txt.replace(a, b)
+        if new_txt != txt:
+            lf.write_text(new_txt, encoding="utf-8")
+            print(f"[LAUNCHER] Đã Việt hóa nhãn nút trong {lf.name}.")
+
+    # 2) Tìm ĐÚNG file chứa Form { hoặc List { trên toàn bộ Launcher*.swift (KHÔNG rơi nhầm vào VStack phụ ở Launcher.swift!)
+    target: Path | None = None
+    matched_kind: str | None = None
+    matched_obj = None
+
+    for kind, pat in [
+        ("form", r"\bForm(?:\s*\([^)]*\))?\s*\{"),
+        ("list", r"\bList(?:\s*\([^)]*\))?\s*\{"),
+    ]:
+        for lf in launcher_files:
+            txt = lf.read_text(encoding="utf-8")
+            m = re.search(pat, txt)
+            if m:
+                target = lf
+                matched_kind = kind
+                matched_obj = m
+                break
+        if target:
+            break
+
+    # Fallback cuối cùng: chỉ dùng VStack nếu KHÔNG file Launcher*.swift nào có Form/List
     if not target:
-        raise RuntimeError("Không tìm thấy Launcher.swift trong engine!")
+        for lf in launcher_files:
+            txt = lf.read_text(encoding="utf-8")
+            m = re.search(r"\bVStack(?:\s*\([^)]*\))?\s*\{", txt)
+            if m:
+                target = lf
+                matched_kind = "vstack"
+                matched_obj = m
+                break
 
-    orig = target.read_text(encoding="utf-8")
-    if "MiaoPresetState" in orig:
-        print(f"[LAUNCHER] {target} đã được vá v2.3 trước đó.")
-        return
+    if not target or not matched_obj or not matched_kind:
+        raise RuntimeError("Không tìm thấy Form/List/VStack trong bất kỳ file Launcher*.swift nào!")
 
-    src = orig
-
-    src = src.replace('Text("Play")', 'Text("Chơi ngay")')
-    src = src.replace('Button("Play"', 'Button("Chơi ngay"')
-    src = src.replace('"Version ', '"Phiên bản ')
-    src = src.replace('"Reset to tested defaults"', '"Đặt lại mặc định đã kiểm thử"')
-    src = src.replace('"Cloud saves"', '"Lưu trữ đám mây (iCloud)"')
+    src = target.read_text(encoding="utf-8")
+    # Chỉ xóa nền đục trên đúng file được gắn MiaoSideBgView
     src = src.replace("Color.black", "Color.clear")
     src = src.replace("Color(.systemBackground)", "Color.clear")
     src = src.replace("Color(.systemGroupedBackground)", "Color.clear")
 
-    patched_list = None
-    for kind, pat in [
-        ("form", r"Form\s*\{"),
-        ("list", r"List\s*\{"),
-        ("vstack", r"VStack(?:\([^)]*\))?\s*\{"),
-    ]:
-        m = re.search(pat, src)
-        if not m:
-            continue
-        open_idx = m.end() - 1
-        close_idx = find_matching_brace(src, open_idx)
-        if close_idx == -1:
-            continue
+    # Tìm lại vị trí match sau khi replace màu nền
+    pat_map = {
+        "form": r"\bForm(?:\s*\([^)]*\))?\s*\{",
+        "list": r"\bList(?:\s*\([^)]*\))?\s*\{",
+        "vstack": r"\bVStack(?:\s*\([^)]*\))?\s*\{",
+    }
+    m = re.search(pat_map[matched_kind], src)
+    assert m is not None
+    open_idx = m.end() - 1
+    close_idx = find_matching_brace(src, open_idx)
+    if close_idx == -1:
+        raise RuntimeError(f"Không khớp ngoặc đóng cho {matched_kind} trong {target.name}!")
 
-        inner = src[m.end() : close_idx]
-        if kind in ("form", "list"):
-            out_inner = []
-            pos = 0
-            sec_idx = 0
-            for sm in re.finditer(r"Section\s*(?:\([^)]*\))?\s*\{", inner):
-                if sm.start() < pos:
-                    continue
-                s_open = sm.end() - 1
-                s_close = find_matching_brace(inner, s_open)
-                if s_close == -1:
-                    continue
-                while True:
-                    m_trail = re.match(r"\s*(?:header|footer)\s*:\s*\{", inner[s_close + 1 :])
-                    if not m_trail:
-                        break
-                    t_open = s_close + 1 + m_trail.end() - 1
-                    t_close = find_matching_brace(inner, t_open)
-                    if t_close == -1:
-                        break
-                    s_close = t_close
-                sec_body = inner[sm.start() : s_close + 1]
-                out_inner.append(inner[pos : s_close + 1])
-                out_inner.append("\n            .listRowBackground(MiaoGlassRowBackground())")
-                low_sec = sec_body.lower()
-                skip_lock = any(k in low_sec for k in ("reset", "cloud", "romfs", "hud", "save", "game data", "icloud"))
-                if sec_idx == 0 and not skip_lock:
-                    out_inner.append("\n            .modifier(MiaoPresetLockModifier())")
-                sec_idx += 1
-                pos = s_close + 1
-            out_inner.append(inner[pos:])
-            inner_glass = "".join(out_inner)
+    inner = src[m.end() : close_idx]
+    if matched_kind in ("form", "list"):
+        out_inner = []
+        pos = 0
+        sec_idx = 0
+        for sm in re.finditer(r"Section\s*(?:\([^)]*\))?\s*\{", inner):
+            if sm.start() < pos:
+                continue
+            s_open = sm.end() - 1
+            s_close = find_matching_brace(inner, s_open)
+            if s_close == -1:
+                continue
+            while True:
+                m_trail = re.match(r"\s*(?:header|footer)\s*:\s*\{", inner[s_close + 1 :])
+                if not m_trail:
+                    break
+                t_open = s_close + 1 + m_trail.end() - 1
+                t_close = find_matching_brace(inner, t_open)
+                if t_close == -1:
+                    break
+                s_close = t_close
+            sec_body = inner[sm.start() : s_close + 1]
+            out_inner.append(inner[pos : s_close + 1])
+            out_inner.append("\n            .listRowBackground(MiaoGlassRowBackground())")
+            low_sec = sec_body.lower()
+            skip_lock = any(k in low_sec for k in ("reset", "cloud", "romfs", "hud", "save", "game data", "icloud"))
+            if sec_idx == 0 and not skip_lock:
+                out_inner.append("\n            .modifier(MiaoPresetLockModifier())")
+            sec_idx += 1
+            pos = s_close + 1
+        out_inner.append(inner[pos:])
+        inner_glass = "".join(out_inner)
 
-            patched_list = (
-                src[: m.end()]
-                + "\n            MiaoTopToolsSection()\n"
-                + inner_glass
-                + src[close_idx : close_idx + 1]
-                + "\n        .modifier(MiaoListGlassModifier())"
-                + src[close_idx + 1 :]
-            )
-        else:
-            patched_list = (
-                src[: m.end()]
-                + "\n            MiaoTopToolsSection()\n"
-                + inner
-                + src[close_idx : close_idx + 1]
-                + "\n        .modifier(MiaoListGlassModifier())"
-                + src[close_idx + 1 :]
-            )
-        print(f"[LAUNCHER] Đã tiêm Glass UI v2.3 + Kéo thả nút + Mapping tay cầm vào {kind} của {target}")
-        break
+        patched_list = (
+            src[: m.end()]
+            + "\n            MiaoTopToolsSection()\n"
+            + inner_glass
+            + src[close_idx : close_idx + 1]
+            + "\n        .modifier(MiaoListGlassModifier())"
+            + src[close_idx + 1 :]
+        )
+    else:
+        patched_list = (
+            src[: m.end()]
+            + "\n            MiaoTopToolsSection()\n"
+            + inner
+            + src[close_idx : close_idx + 1]
+            + "\n        .modifier(MiaoListGlassModifier())"
+            + src[close_idx + 1 :]
+        )
 
-    if not patched_list:
-        raise RuntimeError("Không tìm thấy Form/List/VStack trong Launcher.swift!")
+    print(f"[LAUNCHER] Đã tiêm Glass UI v2.4 + Supabase + Preset + Mapping tay cầm vào {matched_kind} của {target}")
 
     header_add = ""
     if "import UIKit" not in patched_list:
@@ -1619,12 +1678,11 @@ def patch_launcher_swift(engine_dir: Path) -> None:
     if shutil.which("xcrun"):
         res = subprocess.run(["xcrun", "swiftc", "-parse", str(target)], capture_output=True, text=True)
         if res.returncode != 0:
-            print("ERROR: swiftc -parse lỗi trên Launcher.swift:\n", res.stderr)
+            print(f"ERROR: swiftc -parse lỗi trên {target.name}:\n", res.stderr)
             shutil.move(str(backup), str(target))
             raise SystemExit(1)
-        print("[LAUNCHER] Kiểm tra cú pháp Launcher.swift (swiftc -parse): OK!")
+        print(f"[LAUNCHER] Kiểm tra cú pháp {target.name} (swiftc -parse): OK!")
     backup.unlink(missing_ok=True)
-
 
 def patch_disable_auto_save(engine_dir: Path) -> None:
     ios_src = engine_dir / "dm/ios/Sources"

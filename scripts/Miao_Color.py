@@ -62,6 +62,44 @@ static inline float4 miao_apply_cas(
     return float4(clamp(sharpened, mn, mx), center.a);
 }
 
+
+template<typename TexT>
+static inline float4 miao_apply_cas_read(
+    TexT tex,
+    uint2 pos,
+    float4 c,
+    uint mode
+) {
+    if (mode == 0u) return c;
+    uint w = tex.get_width();
+    uint h = tex.get_height();
+    if (w < 4u || h < 4u) return c;
+
+    uint xm = (pos.x > 0u) ? (pos.x - 1u) : 0u;
+    uint xp = (pos.x + 1u < w) ? (pos.x + 1u) : (w - 1u);
+    uint ym = (pos.y > 0u) ? (pos.y - 1u) : 0u;
+    uint yp = (pos.y + 1u < h) ? (pos.y + 1u) : (h - 1u);
+
+    float3 ctr = c.rgb;
+    float3 n = float3(tex.read(uint2(pos.x, ym)).rgb);
+    float3 s = float3(tex.read(uint2(pos.x, yp)).rgb);
+    float3 e = float3(tex.read(uint2(xp, pos.y)).rgb);
+    float3 w_c = float3(tex.read(uint2(xm, pos.y)).rgb);
+
+    float3 mn = min(ctr, min(min(n, s), min(e, w_c)));
+    float3 mx = max(ctr, max(max(n, s), max(e, w_c)));
+
+    float3 amp = saturate(min(mn, 1.0f - mx) / max(mx, float3(1e-4f)));
+    amp = sqrt(amp);
+
+    float peak = (mode >= 2u) ? -0.155f : -0.105f;
+    float3 weight = amp * peak;
+
+    float3 avg4 = n + s + e + w_c;
+    float3 out_rgb = (ctr + avg4 * weight) / (1.0f + 4.0f * weight);
+    return float4(saturate(out_rgb), c.a);
+}
+
 static inline float4 miao_apply_color_filter(float4 c, uint mode) {
     if (mode == 0u) return c;
     float3 rgb = clamp(c.rgb, 0.0f, 1.0f);
@@ -363,7 +401,36 @@ def _patch_metal_file(f: Path, engine_dir: Path, fn_pattern: str) -> tuple[bool,
                 return tex_v, args[0], args[1]
         return None
 
+    def _find_read_call(code_str: str):
+        for mr in re.finditer(r"([A-Za-z_]\w*)\s*\.\s*read\s*\(", code_str):
+            tex_v = mr.group(1)
+            i = mr.end()
+            d = 1
+            args = []
+            cur = []
+            while i < len(code_str) and d > 0:
+                ch = code_str[i]
+                if ch == "(":
+                    d += 1
+                    cur.append(ch)
+                elif ch == ")":
+                    d -= 1
+                    if d == 0:
+                        args.append("".join(cur).strip())
+                        break
+                    cur.append(ch)
+                elif ch == "," and d == 1:
+                    args.append("".join(cur).strip())
+                    cur = []
+                else:
+                    cur.append(ch)
+                i += 1
+            if len(args) >= 1 and args[0]:
+                return tex_v, args[0]
+        return None
+
     sample_info = _find_sample_call(before_ret + " " + ret_expr)
+    read_info = _find_read_call(before_ret + " " + ret_expr) if not sample_info else None
     has_tex2d = bool(re.search(r"texture2d\s*<", params_str))
 
     cast_in = f"float4({ret_expr})" if fn_ret_type == "half4" else ret_expr
@@ -373,10 +440,19 @@ def _patch_metal_file(f: Path, engine_dir: Path, fn_pattern: str) -> tuple[bool,
             f"miao_apply_cas({tex_var}, {smp_var}, float2({uv_var}), {cast_in}, "
             f"is_function_constant_defined(miao_sharp_mode) ? miao_sharp_mode : 0u)"
         )
-        mode_note = "PS5 Broadcast + AMD CAS 5-tap (v3.6)"
+        mode_note = "PS5 Broadcast + AMD CAS 5-tap (sample)"
+    elif read_info and has_tex2d:
+        tex_var, pos_var = read_info
+        expr_with_cas = (
+            f"miao_apply_cas_read({tex_var}, uint2({pos_var}), {cast_in}, "
+            f"is_function_constant_defined(miao_sharp_mode) ? miao_sharp_mode : 0u)"
+        )
+        mode_note = "PS5 Broadcast + AMD CAS 5-tap (read)"
     else:
         expr_with_cas = cast_in
-        mode_note = "PS5 Broadcast (v3.6)"
+        mode_note = "PS5 Broadcast"
+        snippet = re.sub(r"\s+", " ", (before_ret + " return " + ret_expr).strip())[:160]
+        print(f"[COLOR][DIAG] Không khớp .sample()/.read() trong {f.name}:{fn_name} (has_tex2d={has_tex2d}) — body: {snippet}")
 
     filtered = f"miao_apply_color_filter({expr_with_cas}, is_function_constant_defined(miao_color_mode) ? miao_color_mode : 0u)"
     if fn_ret_type == "half4":
@@ -411,7 +487,7 @@ def _patch_metal_file(f: Path, engine_dir: Path, fn_pattern: str) -> tuple[bool,
             f.write_text(src, encoding="utf-8")
             return False, fn_name
 
-    print(f"[COLOR] Đã tiêm {mode_note} (v3.6) vào {f.relative_to(engine_dir)} ({fn_name}) — metal OK!")
+    print(f"[COLOR] Đã tiêm {mode_note} (v3.7) vào {f.relative_to(engine_dir)} ({fn_name}) — metal OK!")
     return True, fn_name
 
 
