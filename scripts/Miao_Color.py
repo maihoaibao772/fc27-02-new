@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-miao_color.py (v3.5 — Natural PS5/Broadcast + Balanced Bracket Patch — Zero-Crash Present Binding + TV OLED Sống động + AMD CAS 5-tap)
+miao_color.py (v3.6 — Natural PS5/Broadcast + Universal Template CAS — Natural PS5/Broadcast + Balanced Bracket Patch — Zero-Crash Present Binding + TV OLED Sống động + AMD CAS 5-tap)
 Tiêm trực tiếp vào `present.metal` (hàm `fs`) của LNPANDY/NX2Apple:
   - DM_MIAO_COLOR:
       0 = Mặc định (Gốc)
@@ -31,8 +31,9 @@ MSL_COLOR_AND_CAS_HELPER = r"""
 constant uint miao_sharp_mode [[function_constant(298)]];
 constant uint miao_color_mode [[function_constant(299)]];
 
+template<typename TexT>
 static inline float4 miao_apply_cas(
-    texture2d<float> tex,
+    TexT tex,
     sampler smp,
     float2 uv,
     float4 center,
@@ -44,10 +45,10 @@ static inline float4 miao_apply_cas(
     float2 px = float2(1.0f / w, 1.0f / h);
 
     float3 c = center.rgb;
-    float3 n = tex.sample(smp, uv + float2(0.0f, -px.y)).rgb;
-    float3 s = tex.sample(smp, uv + float2(0.0f,  px.y)).rgb;
-    float3 e = tex.sample(smp, uv + float2( px.x, 0.0f)).rgb;
-    float3 w_c = tex.sample(smp, uv + float2(-px.x, 0.0f)).rgb;
+    float3 n = float3(tex.sample(smp, uv + float2(0.0f, -px.y)).rgb);
+    float3 s = float3(tex.sample(smp, uv + float2(0.0f,  px.y)).rgb);
+    float3 e = float3(tex.sample(smp, uv + float2( px.x, 0.0f)).rgb);
+    float3 w_c = float3(tex.sample(smp, uv + float2(-px.x, 0.0f)).rgb);
 
     float3 mn = min(c, min(min(n, s), min(e, w_c)));
     float3 mx = max(c, max(max(n, s), max(e, w_c)));
@@ -334,23 +335,48 @@ def _patch_metal_file(f: Path, engine_dir: Path, fn_pattern: str) -> tuple[bool,
     params_str = src[p_start + 1 : p_end]
     before_ret = fn_body[: last_ret.start()]
 
-    m_sample = re.search(
-        r"([A-Za-z_]\w*)\s*\.\s*sample\s*\(\s*([A-Za-z_]\w*)\s*,\s*([A-Za-z0-9_.]+)\s*\)",
-        before_ret + " " + ret_expr,
-    )
-    has_tex2d_float = bool(re.search(r"texture2d\s*<\s*float\s*>", params_str))
+    def _find_sample_call(code_str: str):
+        for ms in re.finditer(r"([A-Za-z_]\w*)\s*\.\s*sample\s*\(", code_str):
+            tex_v = ms.group(1)
+            i = ms.end()
+            d = 1
+            args = []
+            cur = []
+            while i < len(code_str) and d > 0:
+                ch = code_str[i]
+                if ch == "(":
+                    d += 1
+                    cur.append(ch)
+                elif ch == ")":
+                    d -= 1
+                    if d == 0:
+                        args.append("".join(cur).strip())
+                        break
+                    cur.append(ch)
+                elif ch == "," and d == 1:
+                    args.append("".join(cur).strip())
+                    cur = []
+                else:
+                    cur.append(ch)
+                i += 1
+            if len(args) >= 2 and args[0] and args[1]:
+                return tex_v, args[0], args[1]
+        return None
+
+    sample_info = _find_sample_call(before_ret + " " + ret_expr)
+    has_tex2d = bool(re.search(r"texture2d\s*<", params_str))
 
     cast_in = f"float4({ret_expr})" if fn_ret_type == "half4" else ret_expr
-    if m_sample and has_tex2d_float:
-        tex_var, smp_var, uv_var = m_sample.group(1), m_sample.group(2), m_sample.group(3)
+    if sample_info and has_tex2d:
+        tex_var, smp_var, uv_var = sample_info
         expr_with_cas = (
-            f"miao_apply_cas({tex_var}, {smp_var}, {uv_var}, {cast_in}, "
+            f"miao_apply_cas({tex_var}, {smp_var}, float2({uv_var}), {cast_in}, "
             f"is_function_constant_defined(miao_sharp_mode) ? miao_sharp_mode : 0u)"
         )
-        mode_note = "TV OLED Sống động + AMD CAS 5-tap"
+        mode_note = "PS5 Broadcast + AMD CAS 5-tap (v3.6)"
     else:
         expr_with_cas = cast_in
-        mode_note = "TV OLED Sống động"
+        mode_note = "PS5 Broadcast (v3.6)"
 
     filtered = f"miao_apply_color_filter({expr_with_cas}, is_function_constant_defined(miao_color_mode) ? miao_color_mode : 0u)"
     if fn_ret_type == "half4":
@@ -385,7 +411,7 @@ def _patch_metal_file(f: Path, engine_dir: Path, fn_pattern: str) -> tuple[bool,
             f.write_text(src, encoding="utf-8")
             return False, fn_name
 
-    print(f"[COLOR] Đã tiêm {mode_note} (miaomiaochinhmau v3.4) vào {f.relative_to(engine_dir)} ({fn_name}) — metal OK!")
+    print(f"[COLOR] Đã tiêm {mode_note} (v3.6) vào {f.relative_to(engine_dir)} ({fn_name}) — metal OK!")
     return True, fn_name
 
 
