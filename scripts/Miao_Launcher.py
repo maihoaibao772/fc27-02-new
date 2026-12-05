@@ -1391,8 +1391,10 @@ private struct MiaoTopToolsSection: View {
         }
     }
 
-    var body: some View {
-        Section {
+    var inList: Bool = true
+
+    @ViewBuilder
+    private var contentRows: some View {
             // 1. Header Credit + Nút Email gọn ngay đầu trang
             HStack(spacing: 10) {
                 Button(action: { UIApplication.shared.open(kMiaoDiscordURL) }) {
@@ -1492,8 +1494,26 @@ private struct MiaoTopToolsSection: View {
                     .font(.system(size: 11.5))
                     .foregroundColor(Color(red: 1.0, green: 0.85, blue: 0.55))
             }
+            }
+
+    var body: some View {
+        Group {
+            if inList {
+                Section {
+                    contentRows
+                }
+                .listRowBackground(MiaoGlassRowBackground())
+            } else {
+                VStack(alignment: .leading, spacing: 10) {
+                    contentRows
+                }
+                .padding(14)
+                .background(MiaoGlassRowBackground())
+                .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+                .padding(.horizontal, 16)
+                .padding(.top, 8)
+            }
         }
-        .listRowBackground(MiaoGlassRowBackground())
         .alert("Đặt lại dữ liệu Save?", isPresented: $showResetConfirm) {
             Button("Hủy", role: .cancel) {}
             Button("Xóa Save", role: .destructive) { resetSaveFolder() }
@@ -1524,7 +1544,6 @@ def patch_launcher_swift(engine_dir: Path) -> None:
     for d in src_dirs:
         if not d.is_dir():
             continue
-        # Ưu tiên LauncherSettings.swift (NX2Apple mới tách Form/List sang đây), rồi Launcher.swift, rồi các Launcher*.swift khác
         preferred = [d / "LauncherSettings.swift", d / "Launcher.swift"]
         others = sorted(p for p in d.glob("Launcher*.swift") if p not in preferred)
         for p in preferred + others:
@@ -1539,10 +1558,10 @@ def patch_launcher_swift(engine_dir: Path) -> None:
 
     for lf in launcher_files:
         if "MiaoPresetState" in lf.read_text(encoding="utf-8"):
-            print(f"[LAUNCHER] {lf.name} đã được vá v2.4 trước đó.")
+            print(f"[LAUNCHER] {lf.name} đã được vá v2.5 trước đó.")
             return
 
-    # 1) Việt hóa các nút/nhãn chuẩn trên tất cả các file Launcher*.swift (an toàn, không đụng nền)
+    # 1) Việt hóa nhãn nút chuẩn trên tất cả file Launcher*.swift
     ui_replacements = [
         ('Text("Play")', 'Text("Chơi ngay")'),
         ('Button("Play"', 'Button("Chơi ngay"'),
@@ -1559,61 +1578,92 @@ def patch_launcher_swift(engine_dir: Path) -> None:
             lf.write_text(new_txt, encoding="utf-8")
             print(f"[LAUNCHER] Đã Việt hóa nhãn nút trong {lf.name}.")
 
-    # 2) Tìm ĐÚNG file chứa Form { hoặc List { trên toàn bộ Launcher*.swift (KHÔNG rơi nhầm vào VStack phụ ở Launcher.swift!)
-    target: Path | None = None
-    matched_kind: str | None = None
-    matched_obj = None
+    def _find_best_container(txt: str):
+        """Trả về (score, kind, open_brace_idx, close_brace_idx, struct_name) ưu tiên view chính."""
+        views = []
+        for sm in re.finditer(r"struct\s+([A-Za-z_]\w*)\s*:\s*View\s*\{", txt):
+            s_open = sm.end() - 1
+            s_close = find_matching_brace(txt, s_open)
+            if s_close != -1:
+                views.append((sm.group(1), sm.start(), s_open, s_close))
+        if not views:
+            views = [("<file>", 0, 0, len(txt))]
 
-    for kind, pat in [
-        ("form", r"\bForm(?:\s*\([^)]*\))?\s*\{"),
-        ("list", r"\bList(?:\s*\([^)]*\))?\s*\{"),
-    ]:
-        for lf in launcher_files:
-            txt = lf.read_text(encoding="utf-8")
-            m = re.search(pat, txt)
-            if m:
-                target = lf
-                matched_kind = kind
-                matched_obj = m
-                break
-        if target:
-            break
+        best = None
+        for vname, vstart, vs_open, vs_close in views:
+            vbody = txt[vs_open:vs_close]
+            low = vbody.lower()
+            view_bonus = 0
+            if "chơi ngay" in low or '"play"' in low:
+                view_bonus += 40
+            if "đặt lại mặc định" in low or "reset to tested" in low:
+                view_bonus += 35
+            if "foreach" in low or "launcherrow" in low or "settings" in low:
+                view_bonus += 25
+            if "section" in low:
+                view_bonus += 15
+            if any(k in vname.lower() for k in ("launcherview", "settingsview", "mainview", "rootview")):
+                view_bonus += 20
+            if any(k in vname.lower() for k in ("missing", "error", "alert", "sheet", "user", "picker", "progress", "sync", "conflict", "cheat", "amiibo")):
+                view_bonus -= 50
 
-    # Fallback cuối cùng: chỉ dùng VStack nếu KHÔNG file Launcher*.swift nào có Form/List
-    if not target:
-        for lf in launcher_files:
-            txt = lf.read_text(encoding="utf-8")
-            m = re.search(r"\bVStack(?:\s*\([^)]*\))?\s*\{", txt)
-            if m:
-                target = lf
-                matched_kind = "vstack"
-                matched_obj = m
-                break
+            patterns = [
+                (100, "form", r"\bForm(?:\s*\([^)]*\))?\s*\{"),
+                (100, "list", r"\bList(?:\s*\([^)]*\))?\s*\{"),
+                (85, "scrollview", r"\bScrollView(?:\s*\([^)]*\))?\s*\{"),
+                (60, "lazyvstack", r"\bLazyVStack(?:\s*\([^)]*\))?\s*\{"),
+                (50, "vstack", r"\bVStack(?:\s*\([^)]*\))?\s*\{"),
+            ]
+            for base_prio, kind, pat in patterns:
+                for cm in re.finditer(pat, vbody):
+                    c_open_abs = vs_open + cm.end() - 1
+                    c_close_abs = find_matching_brace(txt, c_open_abs)
+                    if c_close_abs == -1:
+                        continue
+                    inner_len = c_close_abs - c_open_abs
+                    size_bonus = min(inner_len // 120, 20)
+                    c_body = txt[c_open_abs:c_close_abs].lower()
+                    inner_bonus = 0
+                    if "foreach" in c_body or "launcherrow" in c_body:
+                        inner_bonus += 25
+                    if "đặt lại mặc định" in c_body or "cloud" in c_body or "chơi ngay" in c_body:
+                        inner_bonus += 20
+                    total_score = base_prio + view_bonus + size_bonus + inner_bonus
+                    cand = (total_score, kind, c_open_abs, c_close_abs, vname)
+                    if best is None or cand[0] > best[0]:
+                        best = cand
+        return best, [v[0] for v in views]
 
-    if not target or not matched_obj or not matched_kind:
-        raise RuntimeError("Không tìm thấy Form/List/VStack trong bất kỳ file Launcher*.swift nào!")
+    global_best = None
+    for lf in launcher_files:
+        txt = lf.read_text(encoding="utf-8")
+        cand, vnames = _find_best_container(txt)
+        print(f"[LAUNCHER][DIAG] {lf.name}: Views={vnames}, best={(cand[0], cand[1], cand[4]) if cand else None}")
+        if cand is not None:
+            if global_best is None or cand[0] > global_best[0]:
+                global_best = (cand[0], cand[1], cand[2], cand[3], cand[4], lf)
 
+    if not global_best:
+        raise RuntimeError("Không tìm thấy Form/List/ScrollView/VStack trong bất kỳ file Launcher*.swift nào!")
+
+    score, matched_kind, open_idx, close_idx, vname, target = global_best
     src = target.read_text(encoding="utf-8")
-    # Chỉ xóa nền đục trên đúng file được gắn MiaoSideBgView
-    src = src.replace("Color.black", "Color.clear")
-    src = src.replace("Color(.systemBackground)", "Color.clear")
-    src = src.replace("Color(.systemGroupedBackground)", "Color.clear")
 
-    # Tìm lại vị trí match sau khi replace màu nền
-    pat_map = {
-        "form": r"\bForm(?:\s*\([^)]*\))?\s*\{",
-        "list": r"\bList(?:\s*\([^)]*\))?\s*\{",
-        "vstack": r"\bVStack(?:\s*\([^)]*\))?\s*\{",
-    }
-    m = re.search(pat_map[matched_kind], src)
-    assert m is not None
-    open_idx = m.end() - 1
-    close_idx = find_matching_brace(src, open_idx)
-    if close_idx == -1:
-        raise RuntimeError(f"Không khớp ngoặc đóng cho {matched_kind} trong {target.name}!")
+    inject_open = open_idx
+    inject_close = close_idx
+    mod_close = close_idx
+    if matched_kind == "scrollview":
+        sv_inner = src[open_idx + 1 : close_idx]
+        m_inner_stack = re.search(r"\b(?:LazyVStack|VStack)(?:\s*\([^)]*\))?\s*\{", sv_inner)
+        if m_inner_stack:
+            st_open = open_idx + 1 + m_inner_stack.end() - 1
+            st_close = find_matching_brace(src, st_open)
+            if st_close != -1 and st_close < close_idx:
+                inject_open = st_open
+                inject_close = st_close
 
-    inner = src[m.end() : close_idx]
     if matched_kind in ("form", "list"):
+        inner = src[open_idx + 1 : close_idx]
         out_inner = []
         pos = 0
         sec_idx = 0
@@ -1646,24 +1696,47 @@ def patch_launcher_swift(engine_dir: Path) -> None:
         inner_glass = "".join(out_inner)
 
         patched_list = (
-            src[: m.end()]
-            + "\n            MiaoTopToolsSection()\n"
+            src[: open_idx + 1]
+            + "\n            MiaoTopToolsSection(inList: true)\n"
             + inner_glass
             + src[close_idx : close_idx + 1]
             + "\n        .modifier(MiaoListGlassModifier())"
             + src[close_idx + 1 :]
         )
     else:
-        patched_list = (
-            src[: m.end()]
-            + "\n            MiaoTopToolsSection()\n"
-            + inner
-            + src[close_idx : close_idx + 1]
-            + "\n        .modifier(MiaoListGlassModifier())"
-            + src[close_idx + 1 :]
-        )
+        if inject_open != open_idx:
+            patched_list = (
+                src[: inject_open + 1]
+                + "\n                MiaoTopToolsSection(inList: false)\n"
+                + src[inject_open + 1 : mod_close + 1]
+                + "\n        .modifier(MiaoListGlassModifier())"
+                + src[mod_close + 1 :]
+            )
+        elif matched_kind == "scrollview":
+            patched_list = (
+                src[: open_idx + 1]
+                + "\n            VStack(alignment: .leading, spacing: 12) {\n"
+                + "                MiaoTopToolsSection(inList: false)\n"
+                + src[open_idx + 1 : close_idx]
+                + "\n            }\n"
+                + src[close_idx : close_idx + 1]
+                + "\n        .modifier(MiaoListGlassModifier())"
+                + src[close_idx + 1 :]
+            )
+        else:
+            patched_list = (
+                src[: open_idx + 1]
+                + "\n            MiaoTopToolsSection(inList: false)\n"
+                + src[open_idx + 1 : close_idx + 1]
+                + "\n        .modifier(MiaoListGlassModifier())"
+                + src[close_idx + 1 :]
+            )
 
-    print(f"[LAUNCHER] Đã tiêm Glass UI v2.4 + Supabase + Preset + Mapping tay cầm vào {matched_kind} của {target}")
+    patched_list = patched_list.replace("Color.black", "Color.clear")
+    patched_list = patched_list.replace("Color(.systemBackground)", "Color.clear")
+    patched_list = patched_list.replace("Color(.systemGroupedBackground)", "Color.clear")
+
+    print(f"[LAUNCHER] Đã tiêm Glass UI v2.5 + Supabase + Preset + Mapping tay cầm vào {matched_kind} (struct {vname}, score={score}) của {target}")
 
     header_add = ""
     if "import UIKit" not in patched_list:

@@ -452,7 +452,6 @@ def _patch_metal_file(f: Path, engine_dir: Path, fn_pattern: str) -> tuple[bool,
         expr_with_cas = cast_in
         mode_note = "PS5 Broadcast"
         snippet = re.sub(r"\s+", " ", (before_ret + " return " + ret_expr).strip())[:160]
-        print(f"[COLOR][DIAG] Không khớp .sample()/.read() trong {f.name}:{fn_name} (has_tex2d={has_tex2d}) — body: {snippet}")
 
     filtered = f"miao_apply_color_filter({expr_with_cas}, is_function_constant_defined(miao_color_mode) ? miao_color_mode : 0u)"
     if fn_ret_type == "half4":
@@ -466,14 +465,92 @@ def _patch_metal_file(f: Path, engine_dir: Path, fn_pattern: str) -> tuple[bool,
 
     abs_ret_start = body_start + last_ret.start()
     abs_ret_end = body_start + last_ret.end()
-    updated = (
-        src[: m_hdr.start()]
-        + MSL_COLOR_AND_CAS_HELPER
-        + "\n"
-        + src[m_hdr.start() : abs_ret_start]
-        + f"return {filtered};"
-        + src[abs_ret_end:]
-    )
+
+    # Nếu fs gọi hàm phụ như `return src_sample(in, t, s, c);`, tìm `.sample(...)` bên trong hàm phụ đó để tiêm AMD CAS 5-tap!
+    src_work = src
+    helper_cas_injected = False
+    if "CAS" not in mode_note:
+        m_helper_call = re.match(r"^([A-Za-z_]\w*)\s*\(", ret_expr)
+        if m_helper_call:
+            hname = m_helper_call.group(1)
+            m_hdef = re.search(
+                rf"(?:static\s+|inline\s+)*\b(float4|half4)\s+{re.escape(hname)}\s*\(([^)]*)\)\s*\{{",
+                src_work[: m_hdr.start()],
+                flags=re.S,
+            )
+            if m_hdef:
+                h_ret_type = m_hdef.group(1)
+                h_body_start = m_hdef.end()
+                hd = 1
+                h_end = -1
+                for idx in range(h_body_start, m_hdr.start()):
+                    if src_work[idx] == "{":
+                        hd += 1
+                    elif src_work[idx] == "}":
+                        hd -= 1
+                        if hd == 0:
+                            h_end = idx
+                            break
+                if h_end != -1:
+                    h_body = src_work[h_body_start:h_end]
+                    h_rets = list(re.finditer(r"\breturn\s+([^;\n]+);", h_body))
+                    if h_rets:
+                        h_last = h_rets[-1]
+                        h_ret_expr = h_last.group(1).strip()
+                        h_before = h_body[: h_last.start()]
+                        h_samp = _find_sample_call(h_before + " " + h_ret_expr)
+                        h_read = _find_read_call(h_before + " " + h_ret_expr) if not h_samp else None
+                        if h_samp:
+                            htex, hsmp, huv = h_samp
+                            h_cast = f"float4({h_ret_expr})" if h_ret_type == "half4" else h_ret_expr
+                            h_wrapped = (
+                                f"miao_apply_cas({htex}, {hsmp}, float2({huv}), {h_cast}, "
+                                f"is_function_constant_defined(miao_sharp_mode) ? miao_sharp_mode : 0u)"
+                            )
+                            if h_ret_type == "half4":
+                                h_wrapped = f"half4({h_wrapped})"
+                            ha_s = h_body_start + h_last.start()
+                            ha_e = h_body_start + h_last.end()
+                            new_h = src_work[: m_hdef.start()] + MSL_COLOR_AND_CAS_HELPER + src_work[m_hdef.start() : ha_s] + f"return {h_wrapped};" + src_work[ha_e:]
+                            delta = len(new_h) - len(src_work)
+                            src_work = new_h
+                            abs_ret_start += delta
+                            abs_ret_end += delta
+                            helper_cas_injected = True
+                            mode_note = f"PS5 Broadcast + AMD CAS 5-tap (qua {hname})"
+                        elif h_read:
+                            htex, hpos = h_read
+                            h_cast = f"float4({h_ret_expr})" if h_ret_type == "half4" else h_ret_expr
+                            h_wrapped = (
+                                f"miao_apply_cas_read({htex}, uint2({hpos}), {h_cast}, "
+                                f"is_function_constant_defined(miao_sharp_mode) ? miao_sharp_mode : 0u)"
+                            )
+                            if h_ret_type == "half4":
+                                h_wrapped = f"half4({h_wrapped})"
+                            ha_s = h_body_start + h_last.start()
+                            ha_e = h_body_start + h_last.end()
+                            new_h = src_work[: m_hdef.start()] + MSL_COLOR_AND_CAS_HELPER + src_work[m_hdef.start() : ha_s] + f"return {h_wrapped};" + src_work[ha_e:]
+                            delta = len(new_h) - len(src_work)
+                            src_work = new_h
+                            abs_ret_start += delta
+                            abs_ret_end += delta
+                            helper_cas_injected = True
+                            mode_note = f"PS5 Broadcast + AMD CAS 5-tap (read qua {hname})"
+
+    if helper_cas_injected:
+        updated = (
+            src_work[: abs_ret_start]
+            + f"return {filtered};"
+            + src_work[abs_ret_end:]
+        )
+    else:
+        updated = (
+            src[: m_hdr.start()]
+            + MSL_COLOR_AND_CAS_HELPER
+            + src[m_hdr.start() : abs_ret_start]
+            + f"return {filtered};"
+            + src[abs_ret_end:]
+        )
     f.write_text(updated, encoding="utf-8")
 
     if f.suffix == ".metal" and shutil.which("xcrun"):
@@ -482,12 +559,31 @@ def _patch_metal_file(f: Path, engine_dir: Path, fn_pattern: str) -> tuple[bool,
             capture_output=True,
             text=True,
         )
+        if res.returncode != 0 and helper_cas_injected:
+            print(f"[COLOR] CẢNH BÁO: CAS qua helper lỗi metal ({res.stderr[:220]}) — tự lùi về PS5 Broadcast an toàn!")
+            orig_abs_s = body_start + last_ret.start()
+            orig_abs_e = body_start + last_ret.end()
+            fallback_upd = (
+                src[: m_hdr.start()]
+                + MSL_COLOR_AND_CAS_HELPER
+                + "\n"
+                + src[m_hdr.start() : orig_abs_s]
+                + f"return {filtered};"
+                + src[orig_abs_e:]
+            )
+            f.write_text(fallback_upd, encoding="utf-8")
+            mode_note = "PS5 Broadcast (fallback)"
+            res = subprocess.run(
+                ["xcrun", "--sdk", "iphoneos", "metal", "-fsyntax-only", str(f)],
+                capture_output=True,
+                text=True,
+            )
         if res.returncode != 0:
             print(f"[COLOR] CẢNH BÁO: metal compiler báo lỗi trên {f.name}: {res.stderr[:500]} — rollback!")
             f.write_text(src, encoding="utf-8")
             return False, fn_name
 
-    print(f"[COLOR] Đã tiêm {mode_note} (v3.7) vào {f.relative_to(engine_dir)} ({fn_name}) — metal OK!")
+    print(f"[COLOR] Đã tiêm {mode_note} (v3.9) vào {f.relative_to(engine_dir)} ({fn_name}) — metal OK!")
     return True, fn_name
 
 
