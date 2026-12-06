@@ -20,88 +20,52 @@ workflows:
           command -v xcodegen >/dev/null 2>&1 || { echo "ERROR: Missing xcodegen"; exit 1; }
           python3 -m venv "$CM_BUILD_DIR/.venv"
           source "$CM_BUILD_DIR/.venv/bin/activate"
-          pip install --no-cache-dir requests
+          pip install --no-cache-dir requests gdown
 
-      - name: 2. Download Existing EaSportsFc27.ipa Only (Gofile / Direct, No RomFS)
+      - name: 2. Download Existing EaSportsFc27.ipa Only (Google Drive / GitHub Release / Direct)
         script: |
           set -euo pipefail
           source "$CM_BUILD_DIR/.venv/bin/activate"
           if [ -z "${OLD_IPA_URL:-}" ]; then
-            echo "ERROR: Hãy thêm biến OLD_IPA_URL (link Gofile chứa EaSportsFc27.ipa) vào nhóm fc27_secrets trên Codemagic!"
+            echo "ERROR: Hãy đặt biến OLD_IPA_URL (link Google Drive hoặc GitHub Release chứa EaSportsFc27.ipa) trong fc27_secrets!"
             exit 1
           fi
 
           OLD_IPA_DIR="$CM_BUILD_DIR/old_ipa_dl"
           mkdir -p "$OLD_IPA_DIR"
 
-          cat << 'GF_HELPER_EOF' > /tmp/gf_dl.py
-          import json, os, re, subprocess, sys, requests
-
-          UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-
-          def main():
-              url, out_dir = sys.argv[1], sys.argv[2]
-              cid = url.rstrip("/").split("/")[-1].split("?")[0]
-              r_acc = requests.post(
-                  "https://api.gofile.io/accounts",
-                  headers={"User-Agent": UA, "Origin": "https://gofile.io", "Referer": "https://gofile.io/"},
-                  timeout=30,
-              )
-              token = r_acc.json().get("data", {}).get("token", "")
-              wt = "4fd6sg89d7s6"
-              try:
-                  txt = requests.get("https://gofile.io/dist/js/config.js", headers={"User-Agent": UA}, timeout=20).text
-                  m = re.search(r'wt\s*[:=]\s*["\']([^"\']+)["\']', txt)
-                  if m:
-                      wt = m.group(1)
-              except Exception:
-                  pass
-              hdrs = {
-                  "User-Agent": UA,
-                  "X-Website-Token": wt,
-                  "Referer": "https://gofile.io/",
-                  "Origin": "https://gofile.io",
-                  "Accept": "*/*",
-              }
-              if token:
-                  hdrs["Authorization"] = f"Bearer {token}"
-              j = requests.get(f"https://api.gofile.io/contents/{cid}?wt={wt}", headers=hdrs, timeout=30).json()
-              if j.get("status") != "ok":
-                  raise SystemExit(f"Gofile API error for {cid}: {j}")
-              children = j.get("data", {}).get("children", {})
-              os.makedirs(out_dir, exist_ok=True)
-              downloaded = 0
-              for item in children.values():
-                  if item.get("type") != "file":
-                      continue
-                  name = item.get("name", "file.ipa")
-                  if not name.lower().endswith(".ipa"):
-                      continue
-                  link = item.get("link", "")
-                  dst = os.path.join(out_dir, name)
-                  print(f"Downloading {name} from Gofile...", flush=True)
-                  subprocess.run([
-                      "curl", "-fL", "--http1.1", "--retry", "5", "--retry-delay", "5",
-                      "-H", f"User-Agent: {UA}",
-                      "-H", "Referer: https://gofile.io/",
-                      "-H", "Origin: https://gofile.io",
-                      "-H", f"Cookie: accountToken={token}",
-                      "-o", dst, link,
-                  ], check=True)
-                  downloaded += 1
-              if downloaded == 0:
-                  raise SystemExit(f"No .ipa file found in Gofile folder {cid}!")
-
-          if __name__ == "__main__":
-              main()
-          GF_HELPER_EOF
-
-          if [[ "$OLD_IPA_URL" == *"gofile.io/d/"* ]]; then
-            python3 /tmp/gf_dl.py "$OLD_IPA_URL" "$OLD_IPA_DIR"
+          if [[ "$OLD_IPA_URL" == *"drive.google.com"* ]] && [ -n "${GDRIVE_ACCESS_TOKEN:-}" ]; then
+            python3 - "$OLD_IPA_URL" "$OLD_IPA_DIR" << 'PY_EOF'
+          import os, re, subprocess, sys, requests
+          url, out_dir = sys.argv[1], sys.argv[2]
+          token = os.environ["GDRIVE_ACCESS_TOKEN"].strip()
+          m = re.search(r"/file/d/([^/?#]+)|[?&]id=([^&#]+)", url)
+          if not m:
+              raise SystemExit(f"Cannot extract Drive file ID from: {url}")
+          fid = m.group(1) or m.group(2)
+          dst = os.path.join(out_dir, "EaSportsFc27.ipa")
+          subprocess.run([
+              "curl", "-fSL", "--retry", "5", "--retry-delay", "5",
+              "-H", f"Authorization: Bearer {token}",
+              "-o", dst, f"https://www.googleapis.com/drive/v3/files/{fid}?alt=media&supportsAllDrives=true"
+          ], check=True)
+          PY_EOF
+          elif [[ "$OLD_IPA_URL" == *"drive.google.com"* ]]; then
+            GID=$(python3 -c 'import re,sys; u=sys.argv[1]; m=re.search(r"/file/d/([^/?#]+)|[?&]id=([^&#]+)", u); print((m.group(1) or m.group(2)) if m else "")' "$OLD_IPA_URL")
+            if [ -n "$GID" ]; then
+              gdown --retries 5 "https://drive.google.com/uc?id=${GID}" -O "$OLD_IPA_DIR/EaSportsFc27.ipa"
+            else
+              gdown --retries 5 --fuzzy "$OLD_IPA_URL" -O "$OLD_IPA_DIR/EaSportsFc27.ipa"
+            fi
+          elif [[ "$OLD_IPA_URL" == *"gofile.io/d/"* ]]; then
+            echo "ERROR: Gofile hiện khóa API tải tự động (error-notPremium). Hãy dùng link Google Drive hoặc GitHub Release cho OLD_IPA_URL!"
+            exit 1
           else
             curl -fSL --http1.1 --retry 5 --retry-delay 5 "$OLD_IPA_URL" -o "$OLD_IPA_DIR/EaSportsFc27.ipa"
           fi
+
           ls -lh "$OLD_IPA_DIR"
+          file "$OLD_IPA_DIR/EaSportsFc27.ipa"
 
       - name: 3. Sync NX2Apple Engine, Apply Miao + VPN LAN Unlock & Fast Repack IPA
         script: |
