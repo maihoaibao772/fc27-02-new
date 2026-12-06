@@ -33,39 +33,37 @@ workflows:
 
           OLD_IPA_DIR="$CM_BUILD_DIR/old_ipa_dl"
           mkdir -p "$OLD_IPA_DIR"
+          DST_IPA="$OLD_IPA_DIR/EaSportsFc27.ipa"
 
-          if [[ "$OLD_IPA_URL" == *"drive.google.com"* ]] && [ -n "${GDRIVE_ACCESS_TOKEN:-}" ]; then
-            python3 - "$OLD_IPA_URL" "$OLD_IPA_DIR" << 'PY_EOF'
-          import os, re, subprocess, sys, requests
-          url, out_dir = sys.argv[1], sys.argv[2]
-          token = os.environ["GDRIVE_ACCESS_TOKEN"].strip()
-          m = re.search(r"/file/d/([^/?#]+)|[?&]id=([^&#]+)", url)
-          if not m:
-              raise SystemExit(f"Cannot extract Drive file ID from: {url}")
-          fid = m.group(1) or m.group(2)
-          dst = os.path.join(out_dir, "EaSportsFc27.ipa")
-          subprocess.run([
-              "curl", "-fSL", "--retry", "5", "--retry-delay", "5",
-              "-H", f"Authorization: Bearer {token}",
-              "-o", dst, f"https://www.googleapis.com/drive/v3/files/{fid}?alt=media&supportsAllDrives=true"
-          ], check=True)
-          PY_EOF
-          elif [[ "$OLD_IPA_URL" == *"drive.google.com"* ]]; then
+          if [[ "$OLD_IPA_URL" == *"drive.google.com"* ]]; then
             GID=$(python3 -c 'import re,sys; u=sys.argv[1]; m=re.search(r"/file/d/([^/?#]+)|[?&]id=([^&#]+)", u); print((m.group(1) or m.group(2)) if m else "")' "$OLD_IPA_URL")
+            echo "Downloading from Google Drive (file_id=${GID:-fuzzy}) via gdown..."
+            GDOWN_OK=0
             if [ -n "$GID" ]; then
-              gdown --retries 5 "https://drive.google.com/uc?id=${GID}" -O "$OLD_IPA_DIR/EaSportsFc27.ipa"
+              gdown --retries 5 "https://drive.google.com/uc?id=${GID}" -O "$DST_IPA" && GDOWN_OK=1 || GDOWN_OK=0
             else
-              gdown --retries 5 --fuzzy "$OLD_IPA_URL" -O "$OLD_IPA_DIR/EaSportsFc27.ipa"
+              gdown --retries 5 --fuzzy "$OLD_IPA_URL" -O "$DST_IPA" && GDOWN_OK=1 || GDOWN_OK=0
+            fi
+
+            if [ "$GDOWN_OK" -ne 1 ] && [ -n "${GDRIVE_ACCESS_TOKEN:-}" ] && [ -n "$GID" ]; then
+              echo "gdown failed; falling back to GDRIVE_ACCESS_TOKEN..."
+              curl -fSL --retry 5 --retry-delay 5 \
+                -H "Authorization: Bearer ${GDRIVE_ACCESS_TOKEN}" \
+                -o "$DST_IPA" \
+                "https://www.googleapis.com/drive/v3/files/${GID}?alt=media&supportsAllDrives=true"
+            elif [ "$GDOWN_OK" -ne 1 ]; then
+              echo "ERROR: Tải Google Drive thất bại! Kiểm tra link đã bật 'Bất kỳ ai có đường liên kết' chưa."
+              exit 1
             fi
           elif [[ "$OLD_IPA_URL" == *"gofile.io/d/"* ]]; then
-            echo "ERROR: Gofile hiện khóa API tải tự động (error-notPremium). Hãy dùng link Google Drive hoặc GitHub Release cho OLD_IPA_URL!"
+            echo "ERROR: Gofile hiện khóa API tải tự động (error-notPremium). Hãy đổi OLD_IPA_URL sang link Google Drive hoặc GitHub Release!"
             exit 1
           else
-            curl -fSL --http1.1 --retry 5 --retry-delay 5 "$OLD_IPA_URL" -o "$OLD_IPA_DIR/EaSportsFc27.ipa"
+            curl -fSL --http1.1 --retry 5 --retry-delay 5 "$OLD_IPA_URL" -o "$DST_IPA"
           fi
 
           ls -lh "$OLD_IPA_DIR"
-          file "$OLD_IPA_DIR/EaSportsFc27.ipa"
+          file "$DST_IPA"
 
       - name: 3. Sync NX2Apple Engine, Apply Miao + VPN LAN Unlock & Fast Repack IPA
         script: |
