@@ -1,36 +1,31 @@
 #!/usr/bin/env python3
 """
-miao_binary_patch_vpn.py — Surgical 4-byte ARM64 binary patch on an existing
-EaSportsFc27.ipa (DmIOS Mach-O) to unlock ZeroTier / Tailscale VPN IPs in DM_LAN_PEERS.
+miao_binary_patch_vpn.py (v3) — Surgical ARM64 binary patch on an existing
+EaSportsFc27.ipa (DmIOS Mach-O) to unlock ZeroTier / Tailscale VPN IPs in DM_NETWORK=lan.
 
-Why binary patch instead of recompiling DmIOS?
-  In NX2Apple iOS single-game IPAs, the rewritten game binaries (main + sdk, ~238 MB)
-  are statically linked inside Payload/DmIOS.app/DmIOS (242.5 MB). Rebuilding DmIOS
-  from scratch requires the full 45-min NSP rewrite + shader pipeline.
-  Patching the single `!route_for(a.s_addr)` rejection branch inside DmIOS takes ~5 seconds
-  and preserves 100% of main/sdk, 7,873 shaders, Glass UI, CustomTouch VN, PS5 Color/CAS,
-  Supabase Email Gate + 10-Min Trial, Vietnamese patch, romfs.id, and assets!
+Patches applied:
+  1. [Confirmed exact] `_parse_explicit`: NOPs `cbz w0` immediately after `bl <_route_for>`
+     (0x1002279b4) so valid IPv4 VPN peers (ZeroTier 10.x / Tailscale 100.64.x) in DM_LAN_PEERS
+     are accepted into `g_explicit` instead of rejected as "not an address on this Wi-Fi or Ethernet".
+  2. [Socket on-link check] Scans `nm` symbols in DmIOS for any boolean on-link / LAN-destination
+     guard (e.g. `*_on_link*`, `*lan_allow*`, `*is_lan_*`) and patches it cleanly if found,
+     while dumping all LAN/LDN/net symbols in the build log for 100% transparency.
 
-Target C code in dm/host/lan_discovery.m (verified from engine source):
-    struct in_addr a;
-    if (inet_pton(AF_INET, tok, &a) != 1 || !route_for(a.s_addr)) {
-        if (!g_logged_peer) fprintf(stderr, "lan: %s is not an address on this Wi-Fi or Ethernet\\n", tok);
-        g_logged_peer = 1;
-        continue;
-    }
+Preserves 100% of main/sdk, 7,873 shaders, Glass UI, CustomTouch VN, PS5 Color/CAS,
+Supabase Email Gate + 10-Min Trial, Vietnamese patch, romfs.id, and assets.
 """
 
 import argparse
-import os
 import plistlib
 import re
 import shutil
 import struct
 import subprocess
-import sys
 from pathlib import Path
 
 ARM64_NOP = struct.pack("<I", 0xD503201F)
+ARM64_MOV_W0_1 = struct.pack("<I", 0x52800020)  # mov w0, #1
+ARM64_RET = struct.pack("<I", 0xD65F03C0)       # ret
 NEEDLE = b"lan: %s is not an address on this Wi-Fi or Ethernet\n"
 
 
@@ -43,12 +38,11 @@ def run(cmd, cwd=None, capture=False):
 
 
 def parse_macho64_sections(data: bytes):
-    """Parse 64-bit little-endian Mach-O header and return dict of (seg, sect) -> (vmaddr, size, fileoff)."""
     magic = struct.unpack_from("<I", data, 0)[0]
     if magic != 0xFEEDFACF:
         raise SystemExit(f"[vpn_binpatch] ERROR: Expected MH_MAGIC_64 (0xfeedfacf), got {hex(magic)}")
     ncmds = struct.unpack_from("<I", data, 16)[0]
-    off = 32  # sizeof(mach_header_64)
+    off = 32
     sections = {}
     for _ in range(ncmds):
         cmd, cmdsize = struct.unpack_from("<II", data, off)
@@ -66,21 +60,13 @@ def parse_macho64_sections(data: bytes):
 
 
 def find_adrp_add_xrefs(data: bytes, text_vmaddr: int, text_size: int, text_foff: int, target_vmaddr: int):
-    """
-    Scan ARM64 __TEXT,__text for ADRP Xd, #page followed within 8 instructions by ADD Xd, Xd, #pageoff
-    computing target_vmaddr. Returns list of (adrp_vmaddr, adrp_foff).
-    """
     target_page = target_vmaddr & ~0xFFF
     target_pageoff = target_vmaddr & 0xFFF
     matches = []
-
-    text_end = text_foff + text_size
-    # Unpack in chunks for speed
     n_insns = text_size // 4
     insns = struct.unpack_from(f"<{n_insns}I", data, text_foff)
 
     for i, insn in enumerate(insns):
-        # ADRP: (insn & 0x9F000000) == 0x90000000
         if (insn & 0x9F000000) != 0x90000000:
             continue
         immlo = (insn >> 29) & 0x3
@@ -93,10 +79,8 @@ def find_adrp_add_xrefs(data: bytes, text_vmaddr: int, text_size: int, text_foff
         if page != target_page:
             continue
         rd = insn & 0x1F
-        # Look ahead up to 8 instructions for ADD (immediate, 64-bit) with rn==rd and imm12==target_pageoff
         for j in range(i + 1, min(i + 9, n_insns)):
             ins2 = insns[j]
-            # ADD Xd, Xn, #imm12 (no shift): (ins2 & 0xFFC00000) == 0x91000000
             if (ins2 & 0xFFC00000) == 0x91000000:
                 rn = (ins2 >> 5) & 0x1F
                 imm12 = (ins2 >> 10) & 0xFFF
@@ -106,64 +90,70 @@ def find_adrp_add_xrefs(data: bytes, text_vmaddr: int, text_size: int, text_foff
     return matches
 
 
-def decode_branch_target(pc: int, insn: int):
+def find_route_for_cbz_from_objdump(dis_text: str):
+    lines = dis_text.splitlines()
+    for i, line in enumerate(lines):
+        if "<_route_for>" in line and re.search(r"\bbl\b", line):
+            for j in range(i + 1, min(i + 4, len(lines))):
+                m = re.match(
+                    r"^\s*([0-9a-fA-F]+):\s+([0-9a-fA-F]{8})\s+(cbz|cbnz)\s+w0,\s*0x([0-9a-fA-F]+)",
+                    lines[j],
+                )
+                if m:
+                    return (
+                        int(m.group(1), 16),
+                        int(m.group(2), 16),
+                        m.group(3),
+                        int(m.group(4), 16),
+                    )
+    return None
+
+
+def scan_and_patch_socket_lan_guards(bin_path: Path, data: bytearray, tx_vm: int, tx_sz: int, tx_foff: int):
     """
-    Decode conditional / CBZ / CBNZ / TBZ / TBNZ branch instructions.
-    Returns (mnemonic, target_pc) or (None, None).
+    Inspect text symbols in DmIOS via `xcrun nm -n` to find any socket-level LAN on-link
+    predicate (e.g. `_lan_allow_addr`, `_is_on_link`, `_dm_lan_allow_ip`, etc.).
     """
-    # CBZ / CBNZ (32-bit or 64-bit): (insn & 0x7E000000) == 0x34000000
-    if (insn & 0x7E000000) == 0x34000000:
-        op = (insn >> 24) & 1
-        imm19 = (insn >> 5) & 0x7FFFF
-        if imm19 & (1 << 18):
-            imm19 -= 1 << 19
-        mnem = "cbnz" if op else "cbz"
-        return mnem, pc + (imm19 << 2)
-
-    # B.cond: (insn & 0xFF000010) == 0x54000000
-    if (insn & 0xFF000010) == 0x54000000:
-        cond = insn & 0xF
-        imm19 = (insn >> 5) & 0x7FFFF
-        if imm19 & (1 << 18):
-            imm19 -= 1 << 19
-        conds = ["eq", "ne", "cs", "cc", "mi", "pl", "vs", "vc", "hi", "ls", "ge", "lt", "gt", "le", "al", "nv"]
-        return f"b.{conds[cond]}", pc + (imm19 << 2)
-
-    # TBZ / TBNZ: (insn & 0x7E000000) == 0x36000000
-    if (insn & 0x7E000000) == 0x36000000:
-        op = (insn >> 24) & 1
-        imm14 = (insn >> 5) & 0x3FFF
-        if imm14 & (1 << 13):
-            imm14 -= 1 << 14
-        mnem = "tbnz" if op else "tbz"
-        return mnem, pc + (imm14 << 2)
-
-    # B (unconditional): (insn & 0xFC000000) == 0x14000000
-    if (insn & 0xFC000000) == 0x14000000:
-        imm26 = insn & 0x3FFFFFF
-        if imm26 & (1 << 25):
-            imm26 -= 1 << 26
-        return "b", pc + (imm26 << 2)
-
-    # BL: (insn & 0xFC000000) == 0x94000000
-    if (insn & 0xFC000000) == 0x94000000:
-        imm26 = insn & 0x3FFFFFF
-        if imm26 & (1 << 25):
-            imm26 -= 1 << 26
-        return "bl", pc + (imm26 << 2)
-
-    return None, None
-
-
-def disassemble_window(bin_path: Path, start_vm: int, end_vm: int):
     try:
-        out = run(
-            ["xcrun", "llvm-objdump", "-d", f"--start-address={hex(start_vm)}", f"--stop-address={hex(end_vm)}", str(bin_path)],
+        nm_out = run(["xcrun", "nm", "-n", str(bin_path)], capture=True)
+    except Exception as e:
+        print(f"[vpn_binpatch] Note: nm scan skipped ({e})")
+        return
+
+    text_syms = []
+    for line in nm_out.splitlines():
+        parts = line.split()
+        if len(parts) == 3 and parts[1] in ("t", "T"):
+            addr = int(parts[0], 16)
+            name = parts[2]
+            if re.search(r"(?:lan|on_link|onlink|route_for|ldn|dm_sk_)", name, re.IGNORECASE):
+                text_syms.append((addr, name))
+
+    print(f"\n[vpn_binpatch] Relevant LAN/LDN/Socket symbols in DmIOS ({len(text_syms)} found):")
+    for addr, name in text_syms[:80]:
+        print(f"  {hex(addr)}  {name}")
+    print("-" * 60)
+
+    # Auto-patch ONLY unambiguous boolean IP-permission predicates (never getters/hooks/setters!)
+    allow_pat = re.compile(
+        r"^_+(?:dm_)?(?:net_|sk_|lan_)?(?:is_on_link|lan_is_on_link|lan_allow|allow_lan|lan_addr_ok|lan_ip_ok|lan_peer_ok|on_link_addr|ip_on_link|addr_on_link)$",
+        re.IGNORECASE,
+    )
+    for addr, name in text_syms:
+        if not allow_pat.match(name):
+            continue
+        if not (tx_vm <= addr < tx_vm + tx_sz - 8):
+            continue
+        foff = tx_foff + (addr - tx_vm)
+        dis = run(
+            ["xcrun", "llvm-objdump", "-d", f"--start-address={hex(addr)}", f"--stop-address={hex(addr + 0x40)}", str(bin_path)],
             capture=True,
         )
-        return out
-    except Exception:
-        return ""
+        print(f"[vpn_binpatch] Found boolean LAN guard {name} at {hex(addr)}:\n{dis}")
+        # Patch to `mov w0, #1; ret` so socket on-link guard allows VPN IPv4 peers too
+        data[foff : foff + 4] = ARM64_MOV_W0_1
+        data[foff + 4 : foff + 8] = ARM64_RET
+        print(f"[vpn_binpatch] Patched {name} at {hex(addr)} -> mov w0, #1; ret")
 
 
 def patch_binary(bin_path: Path):
@@ -178,7 +168,6 @@ def patch_binary(bin_path: Path):
 
     str_pos = data.find(NEEDLE, cs_foff, cs_foff + cs_sz)
     if str_pos == -1:
-        # Try without trailing newline
         str_pos = data.find(NEEDLE.rstrip(b"\n"), cs_foff, cs_foff + cs_sz)
     if str_pos == -1:
         raise SystemExit("[vpn_binpatch] ERROR: Rejection string not found in __TEXT,__cstring!")
@@ -188,110 +177,48 @@ def patch_binary(bin_path: Path):
 
     xrefs = find_adrp_add_xrefs(data, tx_vm, tx_sz, tx_foff, str_vm)
     if not xrefs:
-        raise SystemExit("[vpn_binpatch] ERROR: No ADRP+ADD xref found to rejection string in __TEXT,__text!")
+        raise SystemExit("[vpn_binpatch] ERROR: No ADRP+ADD xref found in __TEXT,__text!")
 
-    print(f"[vpn_binpatch] Found {len(xrefs)} xref(s): {[hex(x[0]) for x in xrefs]}")
-    xref_vm, xref_foff = xrefs[0]
+    xref_vm, _ = xrefs[0]
+    print(f"[vpn_binpatch] Found xref at {hex(xref_vm)}")
 
-    # Print disassembly window around the xref for full transparency in Codemagic logs
-    dis = disassemble_window(bin_path, max(tx_vm, xref_vm - 0x120), min(tx_vm + tx_sz, xref_vm + 0x60))
-    if dis:
-        print("\n[vpn_binpatch] Disassembly around rejection site:")
-        print(dis)
-        print("-" * 60)
-
-    # Strategy:
-    # Look backwards up to 64 instructions (256 bytes) before xref_vm.
-    # In `if (inet_pton(AF_INET, tok, &a) != 1 || !route_for(a.s_addr)) { if (!g_logged_peer) fprintf(...); ... }`:
-    #   Case 1 (fall-through to reject, branch-over on success):
-    #     BL inet_pton
-    #     CMP W0, #1
-    #     B.NE <reject_block>   (or falls into route_for if == 1)
-    #     BL route_for
-    #     CBNZ W0, <accept_block>  <-- if route_for != 0, jump PAST reject_block to accept_block!
-    #     <reject_block> (where xref_vm lives!)
-    #   Case 2 (jump-to-reject on failure):
-    #     BL inet_pton
-    #     CMP W0, #1
-    #     B.NE <reject_block>
-    #     BL route_for
-    #     CBZ W0, <reject_block>   <-- if route_for == 0, jump TO reject_block!
-    #
-    # Let's inspect all branches in [xref_vm - 0x100, xref_vm] and also check if there's a `BL route_for`!
-
-    win_start_foff = max(tx_foff, xref_foff - 0x100)
-    win_insns = []
-    for foff in range(win_start_foff, xref_foff, 4):
-        pc = tx_vm + (foff - tx_foff)
-        insn = struct.unpack_from("<I", data, foff)[0]
-        mnem, tgt = decode_branch_target(pc, insn)
-        win_insns.append((pc, foff, insn, mnem, tgt))
-
-    # Look for the LAST BL before xref_vm that is NOT inside the reject block itself
-    # Typically there are two BLs before the reject block:
-    #   1) BL _inet_pton
-    #   2) BL route_for  (immediately followed within 1-3 insns by CBZ/CBNZ W0)
-    # Let's check for a `BL` followed within 1..3 instructions by `cbz` or `cbnz`!
-    bl_route_for = None
-    branch_after_route_for = None
-
-    for idx in range(len(win_insns) - 1, -1, -1):
-        pc, foff, insn, mnem, tgt = win_insns[idx]
-        if mnem == "bl":
-            # Check next 1..3 instructions for cbz / cbnz / b.eq / b.ne
-            for k in range(idx + 1, min(idx + 4, len(win_insns))):
-                pc2, foff2, insn2, mnem2, tgt2 = win_insns[k]
-                if mnem2 in ("cbz", "cbnz"):
-                    # Verify it tests W0 (rd == 0)
-                    if (insn2 & 0x1F) == 0:
-                        bl_route_for = (pc, foff, tgt)
-                        branch_after_route_for = (pc2, foff2, insn2, mnem2, tgt2)
-                        break
-            if branch_after_route_for:
-                break
-
-    if branch_after_route_for:
-        pc2, foff2, insn2, mnem2, tgt2 = branch_after_route_for
-        print(f"[vpn_binpatch] Matched BL route_for at {hex(bl_route_for[0])} (target={hex(bl_route_for[2])})")
-        print(f"[vpn_binpatch] Matched test branch at {hex(pc2)}: {mnem2} w0, {hex(tgt2)}")
-
-        if mnem2 == "cbz":
-            # CBZ W0, <reject_block> -> NOP it so route_for()==0 does NOT jump to reject!
-            print(f"[vpn_binpatch] Patching {hex(pc2)} (cbz w0 -> reject) to NOP (0xD503201F)")
-            data[foff2 : foff2 + 4] = ARM64_NOP
-        elif mnem2 == "cbnz":
-            # CBNZ W0, <accept_block> -> unconditional B <accept_block> so route_for()==0 ALWAYS jumps to accept!
-            delta = (tgt2 - pc2) >> 2
-            b_insn = 0x14000000 | (delta & 0x3FFFFFF)
-            print(f"[vpn_binpatch] Patching {hex(pc2)} (cbnz w0 -> accept {hex(tgt2)}) to unconditional B ({hex(b_insn)})")
-            data[foff2 : foff2 + 4] = struct.pack("<I", b_insn)
-
-        bin_path.write_bytes(data)
-        print("[vpn_binpatch] Binary patch applied successfully!")
-        return
-
-    # Fallback: If route_for() was INLINED, look for the closest `cbnz` jumping PAST xref_vm (into accept block)
-    # or `cbz` jumping INTO [xref_vm - 0x20, xref_vm] (reject block), right before xref_vm.
-    for pc2, foff2, insn2, mnem2, tgt2 in reversed(win_insns[-12:]):
-        if mnem2 == "cbnz" and tgt2 > xref_vm + 8 and (tgt2 - xref_vm) < 0x100:
-            delta = (tgt2 - pc2) >> 2
-            b_insn = 0x14000000 | (delta & 0x3FFFFFF)
-            print(f"[vpn_binpatch] Inlined fallback: patching {hex(pc2)} (cbnz -> accept {hex(tgt2)}) to unconditional B ({hex(b_insn)})")
-            data[foff2 : foff2 + 4] = struct.pack("<I", b_insn)
-            bin_path.write_bytes(data)
-            print("[vpn_binpatch] Binary patch applied successfully (inlined fallback)!")
-            return
-        if mnem2 == "cbz" and abs(tgt2 - xref_vm) <= 0x24:
-            print(f"[vpn_binpatch] Inlined fallback: patching {hex(pc2)} (cbz -> reject {hex(tgt2)}) to NOP")
-            data[foff2 : foff2 + 4] = ARM64_NOP
-            bin_path.write_bytes(data)
-            print("[vpn_binpatch] Binary patch applied successfully (inlined fallback)!")
-            return
-
-    raise SystemExit(
-        "[vpn_binpatch] ERROR: Could not safely identify the !route_for() branch instruction! "
-        "Inspect the printed disassembly above."
+    win_start = max(tx_vm, xref_vm - 0x80)
+    win_end = min(tx_vm + tx_sz, xref_vm + 0x100)
+    dis = run(
+        ["xcrun", "llvm-objdump", "-d", f"--start-address={hex(win_start)}", f"--stop-address={hex(win_end)}", str(bin_path)],
+        capture=True,
     )
+    print("\n[vpn_binpatch] Disassembly around _parse_explicit:")
+    print(dis)
+    print("-" * 60)
+
+    hit = find_route_for_cbz_from_objdump(dis)
+    if not hit:
+        raise SystemExit("[vpn_binpatch] ERROR: Could not locate `bl <_route_for>` + `cbz/cbnz w0` in _parse_explicit!")
+
+    cbz_vm, expected_insn, mnem, tgt_vm = hit
+    cbz_foff = tx_foff + (cbz_vm - tx_vm)
+    actual_insn = struct.unpack_from("<I", data, cbz_foff)[0]
+    if actual_insn != expected_insn:
+        raise SystemExit(
+            f"[vpn_binpatch] ERROR: Instruction mismatch at {hex(cbz_vm)}: "
+            f"expected {hex(expected_insn)}, got {hex(actual_insn)}"
+        )
+
+    if mnem == "cbz":
+        print(f"[vpn_binpatch] Patching {hex(cbz_vm)} ({hex(actual_insn)}: cbz w0, {hex(tgt_vm)}) -> NOP (0xD503201F)")
+        data[cbz_foff : cbz_foff + 4] = ARM64_NOP
+    else:
+        delta = (tgt_vm - cbz_vm) >> 2
+        b_insn = 0x14000000 | (delta & 0x3FFFFFF)
+        print(f"[vpn_binpatch] Patching {hex(cbz_vm)} ({hex(actual_insn)}: cbnz w0, {hex(tgt_vm)}) -> B {hex(tgt_vm)} ({hex(b_insn)})")
+        data[cbz_foff : cbz_foff + 4] = struct.pack("<I", b_insn)
+
+    # Also scan & patch any explicit boolean socket on-link guard + print all LAN/socket symbols
+    scan_and_patch_socket_lan_guards(bin_path, data, tx_vm, tx_sz, tx_foff)
+
+    bin_path.write_bytes(data)
+    print("[vpn_binpatch] Verified & wrote patch(es) to DmIOS successfully!")
 
 
 def main():
@@ -326,7 +253,6 @@ def main():
 
     patch_binary(bin_path)
 
-    # Re-sign ad-hoc with full RAM entitlements (preserving 100% of Info.plist, shaders, romfs.id, Supabase, assets)
     run([
         "codesign", "--force", "--sign", "-",
         "--entitlements", str(entitlements),
