@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-miao_binary_patch_vpn.py (v4) — Surgical ARM64 binary patch on an existing
+miao_binary_patch_vpn.py (v4.1) — Surgical ARM64 binary patch on an existing
 EaSportsFc27.ipa (DmIOS Mach-O) to unlock ZeroTier / Tailscale VPN play in DM_NETWORK=lan.
 
 Patches applied:
@@ -44,7 +44,14 @@ NET_SYM_RE = re.compile(
 def run(cmd, cwd=None, capture=False):
     print(f"[vpn_binpatch] $ {' '.join(str(c) for c in cmd)}", flush=True)
     if capture:
-        return subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, check=True).stdout
+        return subprocess.run(
+            cmd,
+            cwd=cwd,
+            capture_output=True,
+            encoding="utf-8",
+            errors="replace",
+            check=True,
+        ).stdout
     subprocess.run(cmd, cwd=cwd, check=True)
     return ""
 
@@ -173,7 +180,7 @@ def decode_mov_imm_wreg(insn: int):
     Decode common ARM64 32-bit immediate/zero register loads into (rd, value):
       - MOVZ Wd, #imm16, LSL #0  : 0x52800000 mask 0xFFE00000
       - ORR  Wd, WZR, WZR (mov Wd, wzr) : 0x2A1F03E0 mask 0xFFFFFFE0
-      - MOVN Wd, #imm16, LSL #0  : 0x12800000 mask 0xFFE00000 (e.g. mov w1, #0xffff -> ~0xffff0000)
+      - MOVN Wd, #imm16, LSL #0  : 0x12800000 mask 0xFFE00000
     Returns (rd, val) or None.
     """
     if (insn & 0xFFE00000) == 0x52800000:
@@ -248,7 +255,7 @@ def patch_setsockopt_vpn_cages(bin_path: Path, data: bytearray, tx_vm: int, tx_f
 
             dis_ctx = run(
                 [
-                    "xcrun", "llvm-objdump", "--macho", "-d",
+                    "xcrun", "llvm-objdump", "-d",
                     f"--start-address={hex(max(start, pc - 0x24))}",
                     f"--stop-address={hex(min(end, pc + 0x10))}",
                     str(bin_path),
@@ -294,7 +301,7 @@ def dump_net_diagnostics(bin_path: Path, data: bytearray, tx_vm: int, tx_foff: i
         if inspect_re.match(name):
             cap_end = min(end, start + 0x180)
             dis = run(
-                ["xcrun", "llvm-objdump", "--macho", "-d", f"--start-address={hex(start)}", f"--stop-address={hex(cap_end)}", str(bin_path)],
+                ["xcrun", "llvm-objdump", "-d", f"--start-address={hex(start)}", f"--stop-address={hex(cap_end)}", str(bin_path)],
                 capture=True,
             )
             print(f"\n[vpn_binpatch] Disassembly of {name} ({hex(start)}..{hex(cap_end)}):")
@@ -382,7 +389,7 @@ def patch_binary(bin_path: Path):
 
 
 def main():
-    ap = argparse.ArgumentParser(description="Surgical ARM64 binary patch v4 for ZeroTier/VPN LDN on existing IPA")
+    ap = argparse.ArgumentParser(description="Surgical ARM64 binary patch v4.1 for ZeroTier/VPN LDN on existing IPA")
     ap.add_argument("--old-ipa", required=True, help="Path to existing EaSportsFc27.ipa")
     ap.add_argument("--out-ipa", required=True, help="Path to output patched .ipa")
     ap.add_argument("--entitlements", required=True, help="Path to ios_entitlements.plist")
