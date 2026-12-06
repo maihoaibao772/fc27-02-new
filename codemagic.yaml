@@ -1,33 +1,26 @@
 workflows:
   patch-ipa-fast:
-    name: EA SPORTS FC 27 iOS Fast IPA Patch (ZeroTier/VPN LAN Unlock ~5m, No RomFS)
+    name: EA SPORTS FC 27 iOS Ultra-Fast VPN Patch (~2m, No RomFS, No Rebuild)
     instance_type: mac_mini_m2
-    max_build_duration: 30
+    max_build_duration: 15
     environment:
       groups:
         - fc27_secrets
       xcode: 27.0
     scripts:
-      - name: 1. Verify Xcode + Metal + xcodegen (Fast Setup)
+      - name: 1. Install gdown (10s)
         script: |
           set -euo pipefail
-          if ! xcrun -sdk iphoneos metal --version >/dev/null 2>&1; then
-            xcodebuild -downloadComponent MetalToolchain || true
-            sleep 3
-          fi
-          xcrun -sdk iphoneos metal --version
-          brew install xcodegen || true
-          command -v xcodegen >/dev/null 2>&1 || { echo "ERROR: Missing xcodegen"; exit 1; }
           python3 -m venv "$CM_BUILD_DIR/.venv"
           source "$CM_BUILD_DIR/.venv/bin/activate"
-          pip install --no-cache-dir requests gdown
+          pip install --no-cache-dir gdown
 
-      - name: 2. Download Existing EaSportsFc27.ipa Only (Google Drive / GitHub Release / Direct)
+      - name: 2. Download Existing EaSportsFc27.ipa Only (Google Drive / Direct)
         script: |
           set -euo pipefail
           source "$CM_BUILD_DIR/.venv/bin/activate"
           if [ -z "${OLD_IPA_URL:-}" ]; then
-            echo "ERROR: Hãy đặt biến OLD_IPA_URL (link Google Drive hoặc GitHub Release chứa EaSportsFc27.ipa) trong fc27_secrets!"
+            echo "ERROR: Hãy đặt biến OLD_IPA_URL (link Google Drive chứa EaSportsFc27.ipa) trong fc27_secrets!"
             exit 1
           fi
 
@@ -37,48 +30,22 @@ workflows:
 
           if [[ "$OLD_IPA_URL" == *"drive.google.com"* ]]; then
             GID=$(python3 -c 'import re,sys; u=sys.argv[1]; m=re.search(r"/file/d/([^/?#]+)|[?&]id=([^&#]+)", u); print((m.group(1) or m.group(2)) if m else "")' "$OLD_IPA_URL")
-            echo "Downloading from Google Drive (file_id=${GID:-fuzzy}) via gdown..."
-            GDOWN_OK=0
+            echo "Downloading EaSportsFc27.ipa from Google Drive (id=${GID:-fuzzy}) via gdown..."
             if [ -n "$GID" ]; then
-              gdown --retries 5 "https://drive.google.com/uc?id=${GID}" -O "$DST_IPA" && GDOWN_OK=1 || GDOWN_OK=0
+              gdown --retries 5 "https://drive.google.com/uc?id=${GID}" -O "$DST_IPA"
             else
-              gdown --retries 5 --fuzzy "$OLD_IPA_URL" -O "$DST_IPA" && GDOWN_OK=1 || GDOWN_OK=0
+              gdown --retries 5 --fuzzy "$OLD_IPA_URL" -O "$DST_IPA"
             fi
-
-            if [ "$GDOWN_OK" -ne 1 ] && [ -n "${GDRIVE_ACCESS_TOKEN:-}" ] && [ -n "$GID" ]; then
-              echo "gdown failed; falling back to GDRIVE_ACCESS_TOKEN..."
-              curl -fSL --retry 5 --retry-delay 5 \
-                -H "Authorization: Bearer ${GDRIVE_ACCESS_TOKEN}" \
-                -o "$DST_IPA" \
-                "https://www.googleapis.com/drive/v3/files/${GID}?alt=media&supportsAllDrives=true"
-            elif [ "$GDOWN_OK" -ne 1 ]; then
-              echo "ERROR: Tải Google Drive thất bại! Kiểm tra link đã bật 'Bất kỳ ai có đường liên kết' chưa."
-              exit 1
-            fi
-          elif [[ "$OLD_IPA_URL" == *"gofile.io/d/"* ]]; then
-            echo "ERROR: Gofile hiện khóa API tải tự động (error-notPremium). Hãy đổi OLD_IPA_URL sang link Google Drive hoặc GitHub Release!"
-            exit 1
           else
             curl -fSL --http1.1 --retry 5 --retry-delay 5 "$OLD_IPA_URL" -o "$DST_IPA"
           fi
 
-          ls -lh "$OLD_IPA_DIR"
-          file "$DST_IPA"
+          ls -lh "$DST_IPA"
 
-      - name: 3. Sync NX2Apple Engine, Apply Miao + VPN LAN Unlock & Fast Repack IPA
+      - name: 3. Surgical 4-Byte ARM64 VPN Unlock Patch & Repack IPA (~30s)
         script: |
           set -euo pipefail
           source "$CM_BUILD_DIR/.venv/bin/activate"
-
-          git clone --depth 1 https://github.com/LNPANDY/NX2Apple.git "$CM_BUILD_DIR/nx2apple"
-          (cd "$CM_BUILD_DIR/nx2apple" && python3 tools/engine.py sync)
-          ENGINE_DIR="$CM_BUILD_DIR/nx2apple/engine"
-
-          # Chạy bộ script Miao UI + CustomTouch VN + Color/CAS + Mở khóa ZeroTier/Tailscale VPN LAN
-          python3 "$CM_BUILD_DIR/scripts/miao_launcher.py" --engine-dir "$ENGINE_DIR"
-          python3 "$CM_BUILD_DIR/scripts/miao_custom_touch_vn.py" --engine-dir "$ENGINE_DIR"
-          python3 "$CM_BUILD_DIR/scripts/miao_color.py" --engine-dir "$ENGINE_DIR"
-          python3 "$CM_BUILD_DIR/scripts/miao_vpn_lan.py" --engine-dir "$ENGINE_DIR"
 
           cat << 'EOF' > "$CM_BUILD_DIR/ios_entitlements.plist"
           <?xml version="1.0" encoding="UTF-8"?>
@@ -93,19 +60,16 @@ workflows:
           </plist>
           EOF
 
-          OLD_IPA=$(find "$CM_BUILD_DIR/old_ipa_dl" -maxdepth 1 -iname "*.ipa" | head -n 1)
           OUT_DIR="$CM_BUILD_DIR/final_out"
           mkdir -p "$OUT_DIR"
 
-          python3 "$CM_BUILD_DIR/scripts/miao_fast_repack_ipa.py" \
-            --engine-dir "$ENGINE_DIR" \
-            --old-ipa "$OLD_IPA" \
+          python3 "$CM_BUILD_DIR/scripts/miao_binary_patch_vpn.py" \
+            --old-ipa "$CM_BUILD_DIR/old_ipa_dl/EaSportsFc27.ipa" \
             --out-ipa "$OUT_DIR/EaSportsFc27_VPN.ipa" \
             --entitlements "$CM_BUILD_DIR/ios_entitlements.plist" \
-            --game-id "0100C49025D3E000" \
-            --work-dir "$CM_BUILD_DIR/fast_work"
+            --work-dir "$CM_BUILD_DIR/binpatch_work"
 
           ls -lh "$OUT_DIR/EaSportsFc27_VPN.ipa"
-          echo "READY: Tải EaSportsFc27_VPN.ipa trong mục Artifacts của Codemagic (giữ nguyên romfs.img cũ trên máy)!"
+          echo "READY: Tải EaSportsFc27_VPN.ipa trong Artifacts (giữ 100% ruột game, shader, Supabase, Việt hóa và romfs.img cũ)!"
     artifacts:
       - final_out/EaSportsFc27_VPN.ipa
