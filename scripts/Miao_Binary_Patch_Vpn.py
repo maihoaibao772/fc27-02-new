@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-miao_binary_patch_vpn.py (v5) — Surgical ARM64 binary patch on an existing
+miao_binary_patch_vpn.py (v5.1) — Surgical ARM64 binary patch on an existing
 EaSportsFc27.ipa (DmIOS Mach-O) to unlock ZeroTier / Tailscale VPN play in DM_NETWORK=lan.
 
 Patches applied:
@@ -9,13 +9,13 @@ Patches applied:
   2. [Verified] `setsockopt` VPN cages in `hle_ldn` / `hle_net_backend` / `lan_discovery`:
      Replaces `bl _setsockopt` with `mov w0, #0` ONLY for `IP_BOUND_IF` (25) and
      `IP_TTL` (level=0, opt=4) — 6 sites total.
-  3. [NEW - Crucial] `_route_for` (lan_discovery.m):
+  3. [Verified pattern] `_route_for` (lan_discovery.m):
      Replaces final `cbz x9, return_0; ldr w0, [x9]; ret` with `mov w0, #1; ret`
      (AFTER 0.x, 127.x, >=224.x, own local IP, and subnet broadcast checks already
      returned 0) so `_dm_net_lan_peer_interface`, `_ldn_ap_thread`, `_ldn_scan`,
      `_dm_net_connect`, and `_dm_net_send` admit ZeroTier/Tailscale peers instead
      of dropping them or returning ENETUNREACH.
-  4. [NEW - Crucial] `IP_PKTINFO` in `_ldn_send_udp` & `_net_udp_output`:
+  4. [Crucial] `IP_PKTINFO` in `_ldn_send_udp` & `_net_udp_output`:
      Neutralizes `IP_PKTINFO` (26 / 0x1a) cmsg interface pinning before `sendmsg`
      by converting the guarding `cbz` into an unconditional `b` so iOS routes
      10.x / 100.64.x packets through ZeroTier/Tailscale `utun` instead of forcing en0/lo0.
@@ -293,10 +293,10 @@ def patch_route_for_allow_vpn(data: bytearray, tx_vm: int, tx_foff: int, net_fun
     if not rf:
         raise SystemExit("[vpn_binpatch] ERROR: _route_for symbol not found!")
     start, end, name = rf[0]
-    # Search near end of _route_for for: cbz x?, L_ret0; ldr w0, [x?]; ret; mov w0, #0; ret
-    for pc in range(end - 24, start, -4):
+    # Search from end - 20 backwards (5 instructions = 20 bytes)
+    for pc in range(end - 20, start - 1, -4):
         foff = tx_foff + (pc - tx_vm)
-        if foff + 20 > len(data):
+        if foff < 0 or foff + 20 > len(data):
             continue
         i0, i1, i2, i3, i4 = struct.unpack_from("<5I", data, foff)
         cbz = decode_cbz_target(pc, i0)
@@ -327,7 +327,6 @@ def patch_sendmsg_pktinfo(bin_path: Path, data: bytearray, tx_vm: int, tx_foff: 
         print(f"\n[vpn_binpatch] Disassembly of {name} ({hex(start)}..{hex(end)}):")
         print(dis.strip())
 
-        # Find `mov wR, #0x1a` (IP_PKTINFO = 26) inside this function
         pktinfo_pcs = []
         for pc in range(start, end, 4):
             insn = struct.unpack_from("<I", data, tx_foff + (pc - tx_vm))[0]
@@ -340,7 +339,6 @@ def patch_sendmsg_pktinfo(bin_path: Path, data: bytearray, tx_vm: int, tx_foff: 
             continue
 
         for p_pc, reg in pktinfo_pcs:
-            # Look backwards up to 24 instructions for the guarding `cbz wX, <after_pktinfo>`
             found_guard = False
             for back in range(1, 25):
                 gpc = p_pc - back * 4
@@ -351,7 +349,6 @@ def patch_sendmsg_pktinfo(bin_path: Path, data: bytearray, tx_vm: int, tx_foff: 
                 cbz = decode_cbz_target(gpc, ginsn)
                 if cbz:
                     is_cbnz, is_64, rt, tgt = cbz
-                    # Forward branch jumping PAST the IP_PKTINFO setup
                     if (not is_cbnz) and tgt > p_pc and tgt < end:
                         print(
                             f"[vpn_binpatch] [Patch 4] {name} @ {hex(gpc)} "
@@ -369,7 +366,6 @@ def patch_sendmsg_pktinfo(bin_path: Path, data: bytearray, tx_vm: int, tx_foff: 
 
 
 def dump_extra_diagnostics(bin_path: Path, data: bytearray, tx_vm: int, tx_foff: int, net_funcs, stubs):
-    # Dump _net_peer_interface so we verify it has no extra subnet check beyond _route_for
     for start, end, name in net_funcs:
         if name == "_net_peer_interface":
             dis = run(
@@ -379,7 +375,6 @@ def dump_extra_diagnostics(bin_path: Path, data: bytearray, tx_vm: int, tx_foff:
             print(f"\n[vpn_binpatch] Disassembly of {name} ({hex(start)}..{hex(end)}):")
             print(dis.strip())
 
-    # Dump _bind contexts in _ldn_scan and _ldn_create_network to verify INADDR_ANY vs g_wifi_addr
     bind_vm = stubs.get("_bind")
     if bind_vm:
         for start, end, name in net_funcs:
@@ -467,11 +462,11 @@ def patch_binary(bin_path: Path):
     dump_extra_diagnostics(bin_path, data, tx_vm, tx_foff, net_funcs, stubs)
 
     bin_path.write_bytes(data)
-    print("[vpn_binpatch] Verified & wrote all v5 patches to DmIOS successfully!")
+    print("[vpn_binpatch] Verified & wrote all v5.1 patches to DmIOS successfully!")
 
 
 def main():
-    ap = argparse.ArgumentParser(description="Surgical ARM64 binary patch v5 for ZeroTier/VPN LDN on existing IPA")
+    ap = argparse.ArgumentParser(description="Surgical ARM64 binary patch v5.1 for ZeroTier/VPN LDN on existing IPA")
     ap.add_argument("--old-ipa", required=True, help="Path to existing EaSportsFc27.ipa")
     ap.add_argument("--out-ipa", required=True, help="Path to output patched .ipa")
     ap.add_argument("--entitlements", required=True, help="Path to ios_entitlements.plist")
