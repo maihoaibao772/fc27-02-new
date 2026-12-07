@@ -1,34 +1,13 @@
 #!/usr/bin/env python3
 """
-miao_binary_patch_vpn.py (v7) — Surgical ARM64 binary patch on an existing
+miao_binary_patch_vpn.py (v7.1 diag) — Surgical ARM64 binary patch on an existing
 EaSportsFc27.ipa (DmIOS Mach-O) to unlock ZeroTier / Tailscale VPN play in DM_NETWORK=lan.
 
-Patches applied:
-  1. [Verified] `_parse_explicit` (lan_discovery.m):
-     NOPs `cbz w0` after `bl <_route_for>` so VPN IPs in DM_LAN_PEERS are accepted.
-  2. [Verified] `setsockopt` VPN cages in `hle_ldn` / `hle_net_backend` / `lan_discovery`:
-     Replaces `bl _setsockopt` with `mov w0, #0` ONLY for `IP_BOUND_IF` (25) and
-     `IP_TTL` (level=0, opt=4) — 6 sites total.
-  3. [Verified] `_route_for` (lan_discovery.m):
-     Replaces final `cbz x9, return_0; ldr w0, [x9]; ret` with `mov w0, #1; ret`
-     so ZeroTier/Tailscale peers pass on-link admission (`rx=1 matched=1` confirmed!).
-  4. [Verified] `IP_PKTINFO` in `_ldn_send_udp`:
-     Converts `cbz w8, 0x1001e45c0` into `b 0x1001e45c0` (clean `sendto()`).
-  5. [Verified] `IP_PKTINFO` in `_net_udp_output`:
-     - NOPs `b.ne EADDRNOTAVAIL` on interface mismatch.
-     - Replaces `stp w9, w6, [x29, #-0x18]` with `stp w9, wzr, [x29, #-0x18]`
-       so `pktinfo.ipi_ifindex = 0` (routes gameplay UDP via ZeroTier `utun`).
-  6. [NEW v7] Advertise ZeroTier/Tailscale `utun` IPv4 instead of private Wi-Fi `en0`:
-     - 6a (`_net_lan_address`): relaxes `(flags & 0x5b) == 0x43` to `(flags & 0x49) == 0x41`
-       (`IFF_UP | IFF_RUNNING`, not `IFF_LOOPBACK`, allowing `IFF_POINTOPOINT`) and NOPs
-       the `"utun"` rejection `cbz w0` while keeping `pdp`/`ipsec`/`awdl`/`llw` rejected.
-     - 6b (`_dm_net_ipconfig`): bypasses `lan_discovery`'s `en0`-only cached IP callback and
-       replaces the `connect(192.0.2.1)` default-route probe with a 22-instruction ARM64
-       `getifaddrs` scanner that picks any active `AF_INET` `utun*` interface as the
-       preferred local IPv4 (automatically falling back to `en0` when VPN is off).
-
-Preserves 100% of main/sdk, 7,873 shaders, Glass UI, CustomTouch VN, PS5 Color/CAS,
-Supabase Email Gate + 10-Min Trial, Vietnamese patch, romfs.id, and assets.
+v7 achieved full `ldn: connected to 10.73.237.241:11452 (2/2 nodes)` over ZeroTier!
+This v7.1 build keeps all v7 patches intact and dumps the `bsd:u` gameplay socket
+functions (`_dm_net_bind`, `_dm_net_connect`, `_dm_net_sendto`, `_dm_net_sendmsg`,
+`_dm_net_recvfrom`, `_net_set_scope`, `_net_peer_interface`, `_net_udp_output`)
+to locate why EA SPORTS FC 27's gameplay packets time out ~10s after LDN join.
 """
 
 import argparse
@@ -378,13 +357,6 @@ def patch_net_udp_output_pktinfo(data: bytearray, tx_vm: int, tx_foff: int, net_
 
 
 def patch_net_lan_address_allow_utun(data: bytearray, tx_vm: int, tx_foff: int, cs_vm: int, cs_sz: int, cs_foff: int, all_funcs):
-    """
-    Patch 6a in `_net_lan_address`:
-      1. Change `(ifa_flags & 0x5b) == 0x43` to `(ifa_flags & 0x49) == 0x41`
-         so `IFF_POINTOPOINT` (`utun*` VPN tunnels) are accepted alongside `en0`.
-      2. Inspect each `adrp+add` string passed to `strncmp` and NOP ONLY the `cbz w0`
-         that rejects `"utun"`, keeping `"pdp"`, `"ipsec"`, `"awdl"`, `"llw"` rejected.
-    """
     hits = [f for f in all_funcs if f[2] == "_net_lan_address"]
     if not hits:
         raise SystemExit("[vpn_binpatch] ERROR: _net_lan_address symbol not found!")
@@ -396,16 +368,13 @@ def patch_net_lan_address_allow_utun(data: bytearray, tx_vm: int, tx_foff: int, 
     for pc in range(start, end - 12, 4):
         foff = tx_foff + (pc - tx_vm)
         i0, i1, i2 = struct.unpack_from("<3I", data, foff)
-        # Match: mov w9, #0x5b (0x52800b69); and w8, w8, w9 (0x0a090108); cmp w8, #0x43 (0x71010d1f)
         if i0 == 0x52800B69 and i1 == 0x0A090108 and i2 == 0x71010D1F:
-            # mov w9, #0x49 (0x52800929) ; cmp w8, #0x41 (0x7101051f)
             data[foff : foff + 4] = struct.pack("<I", 0x52800929)
             data[foff + 8 : foff + 12] = struct.pack("<I", 0x7101051F)
             print(f"[vpn_binpatch] [Patch 6a] {name} @ {hex(pc)} flags (0x5b/0x43 -> 0x49/0x41 allow IFF_POINTOPOINT)")
             patched_flags = True
             break
 
-    # Find ADRP x1 + ADD x1, x1, #imm12 followed within 4 insns by BL + CBZ w0
     for pc in range(start, end - 20, 4):
         foff = tx_foff + (pc - tx_vm)
         i0 = struct.unpack_from("<I", data, foff)[0]
@@ -413,7 +382,7 @@ def patch_net_lan_address_allow_utun(data: bytearray, tx_vm: int, tx_foff: int, 
         if not dec or dec[0] != 1:
             continue
         i1 = struct.unpack_from("<I", data, foff + 4)[0]
-        if (i1 & 0xFFC003FF) != 0x91000021:  # add x1, x1, #imm12
+        if (i1 & 0xFFC003FF) != 0x91000021:
             continue
         imm12 = (i1 >> 10) & 0xFFF
         str_vm = dec[1] + imm12
@@ -421,9 +390,7 @@ def patch_net_lan_address_allow_utun(data: bytearray, tx_vm: int, tx_foff: int, 
             continue
         s_foff = cs_foff + (str_vm - cs_vm)
         cstr = data[s_foff : s_foff + 16].split(b"\x00", 1)[0].decode("ascii", "ignore")
-        print(f"[vpn_binpatch] [Patch 6a] {name} prefix check @ {hex(pc)}: {cstr!r}")
         if cstr == "utun":
-            # Look forward up to 6 instructions for `cbz w0, ...`
             for k in range(2, 8):
                 cpc = pc + k * 4
                 cfoff = tx_foff + (cpc - tx_vm)
@@ -436,20 +403,11 @@ def patch_net_lan_address_allow_utun(data: bytearray, tx_vm: int, tx_foff: int, 
                     break
 
     if not (patched_flags and patched_utun):
-        raise SystemExit(
-            f"[vpn_binpatch] ERROR: Patch 6a incomplete (flags={patched_flags}, utun={patched_utun})"
-        )
+        raise SystemExit(f"[vpn_binpatch] ERROR: Patch 6a incomplete (flags={patched_flags}, utun={patched_utun})")
     return True
 
 
 def build_utun_finder_shellcode(base_pc: int, done_pc: int):
-    """
-    22-instruction ARM64 loop placed at `_dm_net_ipconfig` probe site (`0x100200e7c..0x100200ed4`).
-    Scans `struct ifaddrs *ifap = [sp]` for the first `AF_INET`, `IFF_UP|IFF_RUNNING`
-    interface whose name starts with `"utun"` (0x6e757475), writes its IPv4 (`sin_addr.s_addr`)
-    to `w27` (or `0` if no IPv4 VPN tunnel exists), and branches to `done_pc` (`0x100200f14`).
-    Uses only scratch registers x8, x9, x10, w11 and output w27.
-    """
     loop_pc = base_pc + 0x10
     next_pc = base_pc + 0x48
     found_pc = base_pc + 0x50
@@ -458,39 +416,30 @@ def build_utun_finder_shellcode(base_pc: int, done_pc: int):
         0x5280001B,                                            # +0x00: mov w27, #0
         0x528E8EAB,                                            # +0x04: movz w11, #0x7475 ("ut")
         0x72ADCEAB,                                            # +0x08: movk w11, #0x6e75, lsl #16 ("un")
-        0xF94003E8,                                            # +0x0c: ldr x8, [sp]        ; p = ifap
+        0xF94003E8,                                            # +0x0c: ldr x8, [sp]
         encode_arm64_cbz64(loop_pc, 8, done_pc),               # +0x10: cbz x8, done_pc
-        0xF9400D09,                                            # +0x14: ldr x9, [x8, #0x18] ; addr = p->ifa_addr
+        0xF9400D09,                                            # +0x14: ldr x9, [x8, #0x18]
         encode_arm64_cbz64(base_pc + 0x18, 9, next_pc),        # +0x18: cbz x9, next_pc
-        0x3940052A,                                            # +0x1c: ldrb w10, [x9, #1]  ; sa_family
-        0x7100095F,                                            # +0x20: cmp w10, #2         ; AF_INET
+        0x3940052A,                                            # +0x1c: ldrb w10, [x9, #1]
+        0x7100095F,                                            # +0x20: cmp w10, #2
         encode_arm64_bcond(base_pc + 0x24, 1, next_pc),        # +0x24: b.ne next_pc
-        0xB940110A,                                            # +0x28: ldr w10, [x8, #0x10]; ifa_flags
-        encode_arm64_tbz(base_pc + 0x2C, 10, 0, next_pc),      # +0x2c: tbz w10, #0, next_pc (IFF_UP)
-        encode_arm64_tbz(base_pc + 0x30, 10, 6, next_pc),      # +0x30: tbz w10, #6, next_pc (IFF_RUNNING)
-        0xF940050A,                                            # +0x34: ldr x10, [x8, #0x8] ; ifa_name
+        0xB940110A,                                            # +0x28: ldr w10, [x8, #0x10]
+        encode_arm64_tbz(base_pc + 0x2C, 10, 0, next_pc),      # +0x2c: tbz w10, #0, next_pc
+        encode_arm64_tbz(base_pc + 0x30, 10, 6, next_pc),      # +0x30: tbz w10, #6, next_pc
+        0xF940050A,                                            # +0x34: ldr x10, [x8, #0x8]
         encode_arm64_cbz64(base_pc + 0x38, 10, next_pc),       # +0x38: cbz x10, next_pc
-        0xB940014A,                                            # +0x3c: ldr w10, [x10]      ; name[0..3]
-        0x6B0B015F,                                            # +0x40: cmp w10, w11        ; == "utun"?
+        0xB940014A,                                            # +0x3c: ldr w10, [x10]
+        0x6B0B015F,                                            # +0x40: cmp w10, w11
         encode_arm64_bcond(base_pc + 0x44, 0, found_pc),       # +0x44: b.eq found_pc
-        0xF9400108,                                            # +0x48: ldr x8, [x8]        ; p = p->ifa_next
+        0xF9400108,                                            # +0x48: ldr x8, [x8]
         struct.unpack("<I", encode_arm64_b(base_pc + 0x4C, loop_pc))[0],   # +0x4c: b loop_pc
-        0xB940053B,                                            # +0x50: ldr w27, [x9, #0x4] ; sin_addr.s_addr
+        0xB940053B,                                            # +0x50: ldr w27, [x9, #0x4]
         struct.unpack("<I", encode_arm64_b(base_pc + 0x54, done_pc))[0],   # +0x54: b done_pc
     ]
-    assert len(insns) == 22
     return struct.pack("<22I", *insns)
 
 
 def patch_dm_net_ipconfig_prefer_utun(data: bytearray, tx_vm: int, tx_foff: int, all_funcs):
-    """
-    Patch 6b in `_dm_net_ipconfig`:
-      1. Convert `cmp w8, #0x1; b.ne <fallback>` (bypass `lan_discovery`'s `en0`-only cached IP)
-         into unconditional `b <fallback>`.
-      2. Replace the `socket(2, 2, 0)` + `connect(192.0.2.1)` default-route probe with our
-         22-instruction `utun` IPv4 scanner so ZeroTier/Tailscale `utun*` becomes `w27`
-         (and gracefully falls back to `en0` with `w27 = 0` when VPN is disconnected).
-    """
     hits = [f for f in all_funcs if f[2] == "_dm_net_ipconfig"]
     if not hits:
         raise SystemExit("[vpn_binpatch] ERROR: _dm_net_ipconfig symbol not found!")
@@ -500,20 +449,17 @@ def patch_dm_net_ipconfig_prefer_utun(data: bytearray, tx_vm: int, tx_foff: int,
     patched_probe = False
     probe_pc = None
 
-    # 1. Bypass `lan_discovery` ipconfig callback (`cmp w8, #1; b.ne <fallback>`)
     for pc in range(start, min(end, start + 0x100), 4):
         foff = tx_foff + (pc - tx_vm)
         i0, i1 = struct.unpack_from("<2I", data, foff)
-        if i0 == 0x7100051F:  # cmp w8, #0x1
+        if i0 == 0x7100051F:
             bc = decode_bcond_target(pc + 4, i1)
-            if bc and bc[0] == 1 and pc + 4 < bc[1] < end:  # b.ne
+            if bc and bc[0] == 1 and pc + 4 < bc[1] < end:
                 data[foff + 4 : foff + 8] = encode_arm64_b(pc + 4, bc[1])
                 print(f"[vpn_binpatch] [Patch 6b] {name} @ {hex(pc + 4)} (skip en0 lan_ops callback) -> B {hex(bc[1])}")
                 bypassed_lan_cb = True
                 break
 
-    # 2. Locate `mov w0, #2; mov w1, #2; mov w2, #0` (socket AF_INET, SOCK_DGRAM, 0)
-    #    and `cmp w27, #0; cset w8, ne` (done_pc)
     done_pc = None
     for pc in range(start, end - 12, 4):
         foff = tx_foff + (pc - tx_vm)
@@ -528,17 +474,42 @@ def patch_dm_net_ipconfig_prefer_utun(data: bytearray, tx_vm: int, tx_foff: int,
         shellcode = build_utun_finder_shellcode(probe_pc, done_pc)
         pfoff = tx_foff + (probe_pc - tx_vm)
         data[pfoff : pfoff + len(shellcode)] = shellcode
-        print(
-            f"[vpn_binpatch] [Patch 6b] {name} @ {hex(probe_pc)}..{hex(probe_pc + len(shellcode))} "
-            f"(22-insn utun IPv4 scanner -> done {hex(done_pc)})"
-        )
+        print(f"[vpn_binpatch] [Patch 6b] {name} @ {hex(probe_pc)}..{hex(probe_pc + len(shellcode))} (22-insn utun scanner)")
         patched_probe = True
 
     if not (bypassed_lan_cb and patched_probe):
-        raise SystemExit(
-            f"[vpn_binpatch] ERROR: Patch 6b incomplete (bypass={bypassed_lan_cb}, probe={patched_probe})"
+        raise SystemExit(f"[vpn_binpatch] ERROR: Patch 6b incomplete (bypass={bypassed_lan_cb}, probe={patched_probe})")
+    return True
+
+
+def dump_bsd_socket_diagnostics(bin_path: Path, all_funcs):
+    print("\n[vpn_binpatch] === BSD/NET SYMBOLS ===")
+    for s, e, n in all_funcs:
+        if re.match(r"^_(?:dm_net_|net_|dm_sk_)", n):
+            print(f"  {hex(s)}..{hex(e)} ({e - s}B) {n}")
+
+    targets = (
+        "_dm_net_bind",
+        "_dm_net_connect",
+        "_dm_net_sendto",
+        "_dm_net_sendmsg",
+        "_dm_net_recvfrom",
+        "_dm_net_recvmsg",
+        "_net_set_scope",
+        "_net_udp_output",
+    )
+    for tname in targets:
+        hits = [f for f in all_funcs if f[2] == tname]
+        if not hits:
+            continue
+        start, end, name = hits[0]
+        cap_end = min(end, start + 0x260)
+        dis = run(
+            ["xcrun", "llvm-objdump", "-d", f"--start-address={hex(start)}", f"--stop-address={hex(cap_end)}", str(bin_path)],
+            capture=True,
         )
-    return (probe_pc, done_pc, end)
+        print(f"\n[vpn_binpatch] Disassembly of {name} ({hex(start)}..{hex(cap_end)}):")
+        print(dis.strip())
 
 
 def patch_binary(bin_path: Path):
@@ -551,7 +522,6 @@ def patch_binary(bin_path: Path):
     cs_vm, cs_sz, cs_foff = sections[("__TEXT", "__cstring")]
     tx_vm, tx_sz, tx_foff = sections[("__TEXT", "__text")]
 
-    # --- Patch 1: _parse_explicit ---
     str_pos = data.find(NEEDLE, cs_foff, cs_foff + cs_sz)
     if str_pos == -1:
         str_pos = data.find(NEEDLE.rstrip(b"\n"), cs_foff, cs_foff + cs_sz)
@@ -596,39 +566,16 @@ def patch_binary(bin_path: Path):
     patch_ldn_send_udp_pktinfo(data, tx_vm, tx_foff, net_funcs)
     patch_net_udp_output_pktinfo(data, tx_vm, tx_foff, net_funcs)
     patch_net_lan_address_allow_utun(data, tx_vm, tx_foff, cs_vm, cs_sz, cs_foff, all_funcs)
-    probe_pc, done_pc, ipcfg_end = patch_dm_net_ipconfig_prefer_utun(data, tx_vm, tx_foff, all_funcs)
+    patch_dm_net_ipconfig_prefer_utun(data, tx_vm, tx_foff, all_funcs)
 
     bin_path.write_bytes(data)
-    print("[vpn_binpatch] Verified & wrote all v7 patches to DmIOS successfully!")
+    print("[vpn_binpatch] Verified & wrote all v7.1 patches to DmIOS successfully!")
 
-    # Verify our newly written 22-insn utun scanner + `_dm_net_ipconfig` tail in objdump
-    dis_v7 = run(
-        [
-            "xcrun", "llvm-objdump", "-d",
-            f"--start-address={hex(probe_pc)}",
-            f"--stop-address={hex(probe_pc + 22 * 4)}",
-            str(bin_path),
-        ],
-        capture=True,
-    )
-    print("\n[vpn_binpatch] Verified disassembly of Patch 6b utun scanner:")
-    print(dis_v7.strip())
-
-    dis_tail = run(
-        [
-            "xcrun", "llvm-objdump", "-d",
-            f"--start-address={hex(done_pc)}",
-            f"--stop-address={hex(min(ipcfg_end, done_pc + 0x110))}",
-            str(bin_path),
-        ],
-        capture=True,
-    )
-    print("\n[vpn_binpatch] Disassembly of _dm_net_ipconfig tail:")
-    print(dis_tail.strip())
+    dump_bsd_socket_diagnostics(bin_path, all_funcs)
 
 
 def main():
-    ap = argparse.ArgumentParser(description="Surgical ARM64 binary patch v7 for ZeroTier/VPN LDN on existing IPA")
+    ap = argparse.ArgumentParser(description="Surgical ARM64 binary patch v7.1 (diag) for ZeroTier/VPN LDN")
     ap.add_argument("--old-ipa", required=True, help="Path to existing EaSportsFc27.ipa")
     ap.add_argument("--out-ipa", required=True, help="Path to output patched .ipa")
     ap.add_argument("--entitlements", required=True, help="Path to ios_entitlements.plist")
