@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
 """
-miao_binary_patch_vpn.py (v7.1 diag) — Surgical ARM64 binary patch on an existing
+miao_binary_patch_vpn.py (v7.2 diag) — Surgical ARM64 binary patch on an existing
 EaSportsFc27.ipa (DmIOS Mach-O) to unlock ZeroTier / Tailscale VPN play in DM_NETWORK=lan.
 
-v7 achieved full `ldn: connected to 10.73.237.241:11452 (2/2 nodes)` over ZeroTier!
-This v7.1 build keeps all v7 patches intact and dumps the `bsd:u` gameplay socket
-functions (`_dm_net_bind`, `_dm_net_connect`, `_dm_net_sendto`, `_dm_net_sendmsg`,
-`_dm_net_recvfrom`, `_net_set_scope`, `_net_peer_interface`, `_net_udp_output`)
-to locate why EA SPORTS FC 27's gameplay packets time out ~10s after LDN join.
+Keeps all v7 patches intact and dumps the actual `bsd:u` send/recv/peer-filter functions:
+  - `_net_peer_interface` (384B)
+  - `_net_local_interface` (284B)
+  - `_net_broadcast_interface` (80B)
+  - `_dm_net_send` (1316B)
+  - `_dm_net_recv` (1636B)
 """
 
 import argparse
@@ -483,27 +484,19 @@ def patch_dm_net_ipconfig_prefer_utun(data: bytearray, tx_vm: int, tx_foff: int,
 
 
 def dump_bsd_socket_diagnostics(bin_path: Path, all_funcs):
-    print("\n[vpn_binpatch] === BSD/NET SYMBOLS ===")
-    for s, e, n in all_funcs:
-        if re.match(r"^_(?:dm_net_|net_|dm_sk_)", n):
-            print(f"  {hex(s)}..{hex(e)} ({e - s}B) {n}")
-
     targets = (
-        "_dm_net_bind",
-        "_dm_net_connect",
-        "_dm_net_sendto",
-        "_dm_net_sendmsg",
-        "_dm_net_recvfrom",
-        "_dm_net_recvmsg",
-        "_net_set_scope",
-        "_net_udp_output",
+        ("_net_peer_interface", 0x200),
+        ("_net_local_interface", 0x160),
+        ("_net_broadcast_interface", 0x80),
+        ("_dm_net_send", 0x380),
+        ("_dm_net_recv", 0x380),
     )
-    for tname in targets:
+    for tname, maxlen in targets:
         hits = [f for f in all_funcs if f[2] == tname]
         if not hits:
             continue
         start, end, name = hits[0]
-        cap_end = min(end, start + 0x260)
+        cap_end = min(end, start + maxlen)
         dis = run(
             ["xcrun", "llvm-objdump", "-d", f"--start-address={hex(start)}", f"--stop-address={hex(cap_end)}", str(bin_path)],
             capture=True,
@@ -569,13 +562,13 @@ def patch_binary(bin_path: Path):
     patch_dm_net_ipconfig_prefer_utun(data, tx_vm, tx_foff, all_funcs)
 
     bin_path.write_bytes(data)
-    print("[vpn_binpatch] Verified & wrote all v7.1 patches to DmIOS successfully!")
+    print("[vpn_binpatch] Verified & wrote all v7.2 patches to DmIOS successfully!")
 
     dump_bsd_socket_diagnostics(bin_path, all_funcs)
 
 
 def main():
-    ap = argparse.ArgumentParser(description="Surgical ARM64 binary patch v7.1 (diag) for ZeroTier/VPN LDN")
+    ap = argparse.ArgumentParser(description="Surgical ARM64 binary patch v7.2 (diag) for ZeroTier/VPN LDN")
     ap.add_argument("--old-ipa", required=True, help="Path to existing EaSportsFc27.ipa")
     ap.add_argument("--out-ipa", required=True, help="Path to output patched .ipa")
     ap.add_argument("--entitlements", required=True, help="Path to ios_entitlements.plist")
