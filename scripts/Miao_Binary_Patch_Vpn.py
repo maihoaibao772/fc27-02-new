@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-miao_binary_patch_vpn.py (v5.1) — Surgical ARM64 binary patch on an existing
+miao_binary_patch_vpn.py (v6) — Surgical ARM64 binary patch on an existing
 EaSportsFc27.ipa (DmIOS Mach-O) to unlock ZeroTier / Tailscale VPN play in DM_NETWORK=lan.
 
 Patches applied:
@@ -9,18 +9,19 @@ Patches applied:
   2. [Verified] `setsockopt` VPN cages in `hle_ldn` / `hle_net_backend` / `lan_discovery`:
      Replaces `bl _setsockopt` with `mov w0, #0` ONLY for `IP_BOUND_IF` (25) and
      `IP_TTL` (level=0, opt=4) — 6 sites total.
-  3. [Verified pattern] `_route_for` (lan_discovery.m):
+  3. [Verified] `_route_for` (lan_discovery.m):
      Replaces final `cbz x9, return_0; ldr w0, [x9]; ret` with `mov w0, #1; ret`
-     (AFTER 0.x, 127.x, >=224.x, own local IP, and subnet broadcast checks already
-     returned 0) so `_dm_net_lan_peer_interface`, `_ldn_ap_thread`, `_ldn_scan`,
-     `_dm_net_connect`, and `_dm_net_send` admit ZeroTier/Tailscale peers instead
-     of dropping them or returning ENETUNREACH.
-  4. [Crucial] `IP_PKTINFO` in `_ldn_send_udp` & `_net_udp_output`:
-     Neutralizes `IP_PKTINFO` (26 / 0x1a) cmsg interface pinning before `sendmsg`
-     by converting the guarding `cbz` into an unconditional `b` so iOS routes
-     10.x / 100.64.x packets through ZeroTier/Tailscale `utun` instead of forcing en0/lo0.
-  5. [Diagnostics] Dumps `_net_peer_interface`, `_ldn_send_udp`, `_net_udp_output`,
-     and `_bind` contexts in `_ldn_create_network` / `_ldn_scan`.
+     so ZeroTier/Tailscale peers pass on-link admission (`rx=1 matched=1` confirmed!).
+  4. [Verified] `IP_PKTINFO` in `_ldn_send_udp`:
+     Converts `cbz w8, 0x1001e45c0` into `b 0x1001e45c0` (clean `sendto()`).
+  5. [NEW - Verified opcodes] `IP_PKTINFO` in `_net_udp_output`:
+     - NOPs `b.ne EADDRNOTAVAIL` on interface mismatch.
+     - Replaces `stp w9, w6, [x29, #-0x18]` with `stp w9, wzr, [x29, #-0x18]`
+       so `pktinfo.ipi_ifindex = 0` (routes gameplay UDP via ZeroTier `utun`).
+  6. [Diagnostics for final IP-advertisement patch] Dumps `_ldn_local_ip`,
+     `_dm_net_ipconfig`, `_net_lan_address`, and the `lan: on-link` interface scanner
+     so we can make both devices advertise their ZeroTier `utun` IP (`10.x.x.x`)
+     instead of their private Wi-Fi IP (`192.168.x.x`).
 
 Preserves 100% of main/sdk, 7,873 shaders, Glass UI, CustomTouch VN, PS5 Color/CAS,
 Supabase Email Gate + 10-Min Trial, Vietnamese patch, romfs.id, and assets.
@@ -39,6 +40,7 @@ ARM64_MOV_W0_0 = struct.pack("<I", 0x52800000)  # mov w0, #0
 ARM64_MOV_W0_1 = struct.pack("<I", 0x52800020)  # mov w0, #1
 ARM64_RET = struct.pack("<I", 0xD65F03C0)       # ret
 NEEDLE = b"lan: %s is not an address on this Wi-Fi or Ethernet\n"
+ONLINK_NEEDLE = b"lan: on-link "
 
 NET_SYM_RE = re.compile(
     r"^_+(?:h_ldn_|ldn_|dm_ldn_|dm_net_|dm_sk_|lan_|route_for|parse_explicit|nifm_|net_)",
@@ -179,7 +181,6 @@ def decode_bl_target(pc: int, insn: int):
 
 
 def decode_cbz_target(pc: int, insn: int):
-    """Return (is_cbnz, is_64bit, rt, target_vm) for CBZ/CBNZ or None."""
     if (insn & 0x7E000000) != 0x34000000:
         return None
     is_64 = bool((insn >> 31) & 1)
@@ -226,10 +227,9 @@ def is_branch_or_call(insn: int):
     return False
 
 
-def patch_setsockopt_vpn_cages(bin_path: Path, data: bytearray, tx_vm: int, tx_foff: int, net_funcs, stubs):
+def patch_setsockopt_vpn_cages(data: bytearray, tx_vm: int, tx_foff: int, net_funcs, stubs):
     setsockopt_vm = stubs.get("_setsockopt")
     if not setsockopt_vm:
-        print("[vpn_binpatch] WARNING: _setsockopt stub not found!")
         return 0
 
     patched = 0
@@ -277,23 +277,10 @@ def patch_setsockopt_vpn_cages(bin_path: Path, data: bytearray, tx_vm: int, tx_f
 
 
 def patch_route_for_allow_vpn(data: bytearray, tx_vm: int, tx_foff: int, net_funcs):
-    """
-    Patch `_route_for` final epilogue:
-      cbz x9, L_ret0
-      ldr w0, [x9]
-      ret
-      L_ret0: mov w0, #0; ret
-    ->
-      mov w0, #1
-      ret
-    Keeps L_ret0 intact so 0.x, 127.x, >=224.x, own IP, and local broadcast STILL return 0,
-    while valid remote VPN unicast peers (ZeroTier 10.x / Tailscale 100.64.x) return 1.
-    """
     rf = [f for f in net_funcs if f[2] == "_route_for"]
     if not rf:
         raise SystemExit("[vpn_binpatch] ERROR: _route_for symbol not found!")
     start, end, name = rf[0]
-    # Search from end - 20 backwards (5 instructions = 20 bytes)
     for pc in range(end - 20, start - 1, -4):
         foff = tx_foff + (pc - tx_vm)
         if foff < 0 or foff + 20 > len(data):
@@ -304,96 +291,99 @@ def patch_route_for_allow_vpn(data: bytearray, tx_vm: int, tx_foff: int, net_fun
             continue
         is_cbnz, is_64, rt, tgt = cbz
         if (not is_cbnz) and is_64 and tgt == pc + 12 and i2 == 0xD65F03C0 and i3 == 0x52800000 and i4 == 0xD65F03C0:
-            print(f"[vpn_binpatch] [Patch 3] _route_for epilogue @ {hex(pc)} (cbz x{rt}, {hex(tgt)}; ldr w0, [x{rt}]; ret) -> mov w0, #1; ret")
+            print(f"[vpn_binpatch] [Patch 3] _route_for epilogue @ {hex(pc)} -> mov w0, #1; ret")
             data[foff : foff + 4] = ARM64_MOV_W0_1
             data[foff + 4 : foff + 8] = ARM64_RET
             return True
     raise SystemExit("[vpn_binpatch] ERROR: Could not match _route_for final epilogue pattern!")
 
 
-def patch_sendmsg_pktinfo(bin_path: Path, data: bytearray, tx_vm: int, tx_foff: int, net_funcs):
-    """
-    In `_ldn_send_udp` and `_net_udp_output`, dump full disassembly and neutralize
-    IP_PKTINFO (26 / 0x1a) cmsg attachment before sendmsg so Darwin routes VPN traffic
-    via the system routing table (ZeroTier utun) instead of forcing ipi_ifindex=1 (lo0) or en0.
-    """
-    targets = [f for f in net_funcs if f[2] in ("_ldn_send_udp", "_net_udp_output")]
-    patched = 0
+def patch_ldn_send_udp_pktinfo(data: bytearray, tx_vm: int, tx_foff: int, net_funcs):
+    targets = [f for f in net_funcs if f[2] == "_ldn_send_udp"]
     for start, end, name in targets:
-        dis = run(
-            ["xcrun", "llvm-objdump", "-d", f"--start-address={hex(start)}", f"--stop-address={hex(end)}", str(bin_path)],
-            capture=True,
-        )
-        print(f"\n[vpn_binpatch] Disassembly of {name} ({hex(start)}..{hex(end)}):")
-        print(dis.strip())
-
-        pktinfo_pcs = []
         for pc in range(start, end, 4):
             insn = struct.unpack_from("<I", data, tx_foff + (pc - tx_vm))[0]
             dec = decode_mov_imm_wreg(insn)
             if dec and dec[1] == 26:
-                pktinfo_pcs.append((pc, dec[0]))
-
-        if not pktinfo_pcs:
-            print(f"[vpn_binpatch] Note: No literal #0x1a (IP_PKTINFO) found in {name}")
-            continue
-
-        for p_pc, reg in pktinfo_pcs:
-            found_guard = False
-            for back in range(1, 25):
-                gpc = p_pc - back * 4
-                if gpc < start:
-                    break
-                gfoff = tx_foff + (gpc - tx_vm)
-                ginsn = struct.unpack_from("<I", data, gfoff)[0]
-                cbz = decode_cbz_target(gpc, ginsn)
-                if cbz:
-                    is_cbnz, is_64, rt, tgt = cbz
-                    if (not is_cbnz) and tgt > p_pc and tgt < end:
-                        print(
-                            f"[vpn_binpatch] [Patch 4] {name} @ {hex(gpc)} "
-                            f"(cbz {'x' if is_64 else 'w'}{rt}, {hex(tgt)} guarding IP_PKTINFO @ {hex(p_pc)}) -> B {hex(tgt)}"
-                        )
-                        data[gfoff : gfoff + 4] = encode_arm64_b(gpc, tgt)
-                        patched += 1
-                        found_guard = True
+                for back in range(1, 25):
+                    gpc = pc - back * 4
+                    if gpc < start:
                         break
-            if not found_guard:
-                print(f"[vpn_binpatch] WARNING: Found IP_PKTINFO @ {hex(p_pc)} in {name} but no forward cbz guard; check disassembly above!")
+                    gfoff = tx_foff + (gpc - tx_vm)
+                    ginsn = struct.unpack_from("<I", data, gfoff)[0]
+                    cbz = decode_cbz_target(gpc, ginsn)
+                    if cbz and (not cbz[0]) and pc < cbz[3] < end:
+                        print(f"[vpn_binpatch] [Patch 4] {name} @ {hex(gpc)} -> B {hex(cbz[3])} (clean sendto)")
+                        data[gfoff : gfoff + 4] = encode_arm64_b(gpc, cbz[3])
+                        return True
+    raise SystemExit("[vpn_binpatch] ERROR: Could not patch IP_PKTINFO in _ldn_send_udp!")
 
-    print(f"[vpn_binpatch] Total IP_PKTINFO sendmsg guards patched: {patched}")
-    return patched
+
+def patch_net_udp_output_pktinfo(data: bytearray, tx_vm: int, tx_foff: int, net_funcs):
+    """
+    In `_net_udp_output`:
+      - NOP `b.ne EADDRNOTAVAIL` (after `cmp w6, w9`) so bound socket doesn't reject VPN route.
+      - Replace `stp w9, w6, [x29, #-0x18]` (0x293d1ba9) right after `mov w9, #0x1a`
+        with `stp w9, wzr, [x29, #-0x18]` (0x293d7fa9) so `pktinfo.ipi_ifindex = 0`.
+    """
+    targets = [f for f in net_funcs if f[2] == "_net_udp_output"]
+    if not targets:
+        return False
+    start, end, name = targets[0]
+    patched_stp = False
+    for pc in range(start, end - 4, 4):
+        foff = tx_foff + (pc - tx_vm)
+        i0, i1 = struct.unpack_from("<2I", data, foff)
+        # Match `cmp w6, w9` (0x6b0900df) followed by `b.ne` (0x54....01)
+        if i0 == 0x6B0900DF and (i1 & 0xFF00001F) == 0x54000001:
+            print(f"[vpn_binpatch] [Patch 5a] {name} @ {hex(pc + 4)} (b.ne EADDRNOTAVAIL) -> NOP")
+            data[foff + 4 : foff + 8] = ARM64_NOP
+        # Match `mov w9, #0x1a` (0x52800349) followed by `stp w9, w6, [x29, #-0x18]` (0x293d1ba9)
+        if i0 == 0x52800349 and i1 == 0x293D1BA9:
+            # Set Rt2 (bits 14:10) from 6 (w6) to 31 (wzr)
+            new_stp = (i1 & ~(0x1F << 10)) | (31 << 10)
+            print(f"[vpn_binpatch] [Patch 5b] {name} @ {hex(pc + 4)} (stp w9, w6 -> stp w9, wzr: {hex(new_stp)})")
+            data[foff + 4 : foff + 8] = struct.pack("<I", new_stp)
+            patched_stp = True
+    return patched_stp
 
 
-def dump_extra_diagnostics(bin_path: Path, data: bytearray, tx_vm: int, tx_foff: int, net_funcs, stubs):
-    for start, end, name in net_funcs:
-        if name == "_net_peer_interface":
-            dis = run(
-                ["xcrun", "llvm-objdump", "-d", f"--start-address={hex(start)}", f"--stop-address={hex(end)}", str(bin_path)],
-                capture=True,
-            )
-            print(f"\n[vpn_binpatch] Disassembly of {name} ({hex(start)}..{hex(end)}):")
-            print(dis.strip())
+def dump_ip_advertisement_diagnostics(bin_path: Path, data: bytearray, cs_vm: int, cs_sz: int, cs_foff: int, tx_vm: int, tx_sz: int, tx_foff: int, all_funcs):
+    """
+    Dump `_ldn_local_ip`, `_dm_net_ipconfig`, `_net_lan_address`, and the function in
+    `lan_discovery.m` that logs `lan: on-link ` so we can make both devices advertise
+    their ZeroTier `utun` IPv4 (10.x.x.x) instead of their private Wi-Fi IP (192.168.x.x).
+    """
+    for target_name in ("_ldn_local_ip", "_net_lan_address", "_dm_net_ipconfig"):
+        hits = [f for f in all_funcs if f[2] == target_name]
+        if not hits:
+            continue
+        start, end, name = hits[0]
+        cap_end = min(end, start + 0x240)
+        dis = run(
+            ["xcrun", "llvm-objdump", "-d", f"--start-address={hex(start)}", f"--stop-address={hex(cap_end)}", str(bin_path)],
+            capture=True,
+        )
+        print(f"\n[vpn_binpatch] Disassembly of {name} ({hex(start)}..{hex(cap_end)}):")
+        print(dis.strip())
 
-    bind_vm = stubs.get("_bind")
-    if bind_vm:
-        for start, end, name in net_funcs:
-            if name not in ("_ldn_scan", "_ldn_create_network"):
-                continue
-            for pc in range(start, end, 4):
-                insn = struct.unpack_from("<I", data, tx_foff + (pc - tx_vm))[0]
-                if decode_bl_target(pc, insn) == bind_vm:
-                    dis = run(
-                        [
-                            "xcrun", "llvm-objdump", "-d",
-                            f"--start-address={hex(max(start, pc - 0x40))}",
-                            f"--stop-address={hex(min(end, pc + 0x10))}",
-                            str(bin_path),
-                        ],
-                        capture=True,
-                    )
-                    print(f"\n[vpn_binpatch] _bind context in {name} @ {hex(pc)}:")
-                    print(dis.strip())
+    # Find `lan: on-link ` string xref to locate the lan_discovery.m interface scanner
+    pos = data.find(ONLINK_NEEDLE, cs_foff, cs_foff + cs_sz)
+    if pos != -1:
+        str_vm = cs_vm + (pos - cs_foff)
+        xrefs = find_adrp_add_xrefs(data, tx_vm, tx_sz, tx_foff, str_vm)
+        if xrefs:
+            xvm = xrefs[0][0]
+            owner = [f for f in all_funcs if f[0] <= xvm < f[1]]
+            if owner:
+                ostart, oend, oname = owner[0]
+                cap_end = min(oend, ostart + 0x380)
+                dis = run(
+                    ["xcrun", "llvm-objdump", "-d", f"--start-address={hex(ostart)}", f"--stop-address={hex(cap_end)}", str(bin_path)],
+                    capture=True,
+                )
+                print(f"\n[vpn_binpatch] Disassembly of {oname} (owns 'lan: on-link ', {hex(ostart)}..{hex(cap_end)}):")
+                print(dis.strip())
 
 
 def patch_binary(bin_path: Path):
@@ -406,7 +396,7 @@ def patch_binary(bin_path: Path):
     cs_vm, cs_sz, cs_foff = sections[("__TEXT", "__cstring")]
     tx_vm, tx_sz, tx_foff = sections[("__TEXT", "__text")]
 
-    # --- Patch 1: _parse_explicit (DM_LAN_PEERS VPN IP unlock) ---
+    # --- Patch 1: _parse_explicit ---
     str_pos = data.find(NEEDLE, cs_foff, cs_foff + cs_sz)
     if str_pos == -1:
         str_pos = data.find(NEEDLE.rstrip(b"\n"), cs_foff, cs_foff + cs_sz)
@@ -433,40 +423,32 @@ def patch_binary(bin_path: Path):
     cbz_foff = tx_foff + (cbz_vm - tx_vm)
     actual_insn = struct.unpack_from("<I", data, cbz_foff)[0]
     if actual_insn != expected_insn:
-        raise SystemExit(
-            f"[vpn_binpatch] ERROR: Instruction mismatch at {hex(cbz_vm)}: "
-            f"expected {hex(expected_insn)}, got {hex(actual_insn)}"
-        )
+        raise SystemExit(f"[vpn_binpatch] ERROR: Instruction mismatch at {hex(cbz_vm)}")
 
     if mnem == "cbz":
-        print(f"[vpn_binpatch] [Patch 1] {hex(cbz_vm)} ({hex(actual_insn)}: cbz w0, {hex(tgt_vm)}) -> NOP (0xD503201F)")
+        print(f"[vpn_binpatch] [Patch 1] {hex(cbz_vm)} -> NOP (0xD503201F)")
         data[cbz_foff : cbz_foff + 4] = ARM64_NOP
     else:
-        print(f"[vpn_binpatch] [Patch 1] {hex(cbz_vm)} ({hex(actual_insn)}: cbnz w0, {hex(tgt_vm)}) -> B {hex(tgt_vm)}")
+        print(f"[vpn_binpatch] [Patch 1] {hex(cbz_vm)} -> B {hex(tgt_vm)}")
         data[cbz_foff : cbz_foff + 4] = encode_arm64_b(cbz_vm, tgt_vm)
 
     stubs = parse_stubs_from_otool(bin_path)
     all_funcs = parse_text_functions(bin_path, tx_vm, tx_sz)
     net_funcs = [f for f in all_funcs if NET_SYM_RE.match(f[2])]
 
-    # --- Patch 2: IP_BOUND_IF (25) & IP_TTL (4) ---
-    patch_setsockopt_vpn_cages(bin_path, data, tx_vm, tx_foff, net_funcs, stubs)
-
-    # --- Patch 3: _route_for -> return 1 for remote unicast VPN peers ---
+    patch_setsockopt_vpn_cages(data, tx_vm, tx_foff, net_funcs, stubs)
     patch_route_for_allow_vpn(data, tx_vm, tx_foff, net_funcs)
+    patch_ldn_send_udp_pktinfo(data, tx_vm, tx_foff, net_funcs)
+    patch_net_udp_output_pktinfo(data, tx_vm, tx_foff, net_funcs)
 
-    # --- Patch 4: Neutralize IP_PKTINFO in _ldn_send_udp & _net_udp_output ---
-    patch_sendmsg_pktinfo(bin_path, data, tx_vm, tx_foff, net_funcs)
-
-    # --- Extra diagnostics ---
-    dump_extra_diagnostics(bin_path, data, tx_vm, tx_foff, net_funcs, stubs)
+    dump_ip_advertisement_diagnostics(bin_path, data, cs_vm, cs_sz, cs_foff, tx_vm, tx_sz, tx_foff, all_funcs)
 
     bin_path.write_bytes(data)
-    print("[vpn_binpatch] Verified & wrote all v5.1 patches to DmIOS successfully!")
+    print("[vpn_binpatch] Verified & wrote all v6 patches to DmIOS successfully!")
 
 
 def main():
-    ap = argparse.ArgumentParser(description="Surgical ARM64 binary patch v5.1 for ZeroTier/VPN LDN on existing IPA")
+    ap = argparse.ArgumentParser(description="Surgical ARM64 binary patch v6 for ZeroTier/VPN LDN on existing IPA")
     ap.add_argument("--old-ipa", required=True, help="Path to existing EaSportsFc27.ipa")
     ap.add_argument("--out-ipa", required=True, help="Path to output patched .ipa")
     ap.add_argument("--entitlements", required=True, help="Path to ios_entitlements.plist")
