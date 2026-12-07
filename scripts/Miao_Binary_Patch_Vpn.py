@@ -1,14 +1,29 @@
 #!/usr/bin/env python3
 """
-miao_binary_patch_vpn.py (v7.2 diag) — Surgical ARM64 binary patch on an existing
+miao_binary_patch_vpn.py (v8) — Surgical ARM64 binary patch on an existing
 EaSportsFc27.ipa (DmIOS Mach-O) to unlock ZeroTier / Tailscale VPN play in DM_NETWORK=lan.
 
-Keeps all v7 patches intact and dumps the actual `bsd:u` send/recv/peer-filter functions:
-  - `_net_peer_interface` (384B)
-  - `_net_local_interface` (284B)
-  - `_net_broadcast_interface` (80B)
-  - `_dm_net_send` (1316B)
-  - `_dm_net_recv` (1636B)
+Patches applied (all 7 layers verified against DmIOS ARM64 disassembly):
+  1. `_parse_explicit`: NOPs `cbz w0` after `bl <_route_for>` so VPN IPs in DM_LAN_PEERS work.
+  2. `setsockopt` VPN cages (6 sites): replaces `IP_BOUND_IF` (25) & `IP_TTL` (level=0, opt=4)
+     with `mov w0, #0`.
+  3. `_route_for`: returns `1` for VPN peers (keeps `0` for 0.x/127.x/multicast/self).
+  4. `_ldn_send_udp`: bypasses `IP_PKTINFO` -> clean `sendto()`.
+  5. `_net_udp_output`: NOPs `b.ne EADDRNOTAVAIL` & sets `pktinfo.ipi_ifindex = 0` (`wzr`).
+  6. Local IP advertisement (`_net_lan_address` + `_dm_net_ipconfig`):
+     - 6a: allows `IFF_POINTOPOINT` + `"utun"` in `_net_lan_address`.
+     - 6b: skips `lan_discovery` `en0`-only callback & runs 22-insn ARM64 `utun` IPv4 scanner
+       so both devices advertise ZeroTier/Tailscale IP (`10.x.x.x` / `100.x.x.x`) when VPN is on
+       and seamlessly fall back to Wi-Fi `en0` when VPN is off.
+  7. [NEW v8] `_dm_net_recv` incoming gameplay UDP filter (fixes EA "Connection has been lost"):
+     - 7a (`0x1001ff0ac`): `cmp w0, w8` -> `cmp w0, w0` (prevents `ENETUNREACH` on `utun` scope mismatch).
+     - 7b (`0x1001ff198..0x1001ff19c`): `cmp w19, w0; b.ne discard` -> `cmp w0, #0; b.eq discard`
+       (stops `_dm_net_recv` from discarding every incoming `utun` UDP packet because `utun_ifindex != 1`).
+     - 7c (`0x1001ff1c8`): NOPs connected-socket `cmp w19, w8; b.ne discard` while keeping
+       peer IP and peer port checks intact.
+
+Preserves 100% of main/sdk, 7,873 shaders, Glass UI, CustomTouch VN, PS5 Color/CAS,
+Supabase Email Gate + 10-Min Trial, Vietnamese patch, romfs.id, and assets.
 """
 
 import argparse
@@ -483,26 +498,60 @@ def patch_dm_net_ipconfig_prefer_utun(data: bytearray, tx_vm: int, tx_foff: int,
     return True
 
 
-def dump_bsd_socket_diagnostics(bin_path: Path, all_funcs):
-    targets = (
-        ("_net_peer_interface", 0x200),
-        ("_net_local_interface", 0x160),
-        ("_net_broadcast_interface", 0x80),
-        ("_dm_net_send", 0x380),
-        ("_dm_net_recv", 0x380),
-    )
-    for tname, maxlen in targets:
-        hits = [f for f in all_funcs if f[2] == tname]
-        if not hits:
-            continue
-        start, end, name = hits[0]
-        cap_end = min(end, start + maxlen)
-        dis = run(
-            ["xcrun", "llvm-objdump", "-d", f"--start-address={hex(start)}", f"--stop-address={hex(cap_end)}", str(bin_path)],
-            capture=True,
-        )
-        print(f"\n[vpn_binpatch] Disassembly of {name} ({hex(start)}..{hex(cap_end)}):")
-        print(dis.strip())
+def patch_dm_net_recv_allow_utun_ifindex(data: bytearray, tx_vm: int, tx_foff: int, all_funcs):
+    """
+    Patch 7 in `_dm_net_recv` (fixes EA SPORTS FC 27 "Connection has been lost" ~10s timeout):
+      In `_dm_net_recv`, kernel `IP_RECVPKTINFO` reports the real ZeroTier `utun` ifindex
+      (e.g. `w19 = 18`), while `_net_peer_interface` returns `1` via `_route_for`.
+      Because `18 != 1`, `_dm_net_recv` was silently discarding EVERY incoming UDP gameplay packet!
+        - 7a: `cmp w0, w8; mov w8, #0x33; csel w24, w8, wzr, ne` -> `cmp w0, w0` (no ENETUNREACH)
+        - 7b: `bl _net_peer_interface; cmp w19, w0; b.ne discard` -> `cmp w0, #0; b.eq discard`
+              (accepts any peer with `_net_peer_interface(src_ip) != 0` regardless of `utun` ifindex)
+        - 7c: `ldr w8, [x25, #0x5c]; cmp w19, w8; b.ne discard` -> NOP `b.ne` (keeps IP & port checks)
+    """
+    hits = [f for f in all_funcs if f[2] == "_dm_net_recv"]
+    if not hits:
+        raise SystemExit("[vpn_binpatch] ERROR: _dm_net_recv symbol not found!")
+    start, end, name = hits[0]
+
+    peer_if_hits = [f for f in all_funcs if f[2] == "_net_peer_interface"]
+    peer_if_vm = peer_if_hits[0][0] if peer_if_hits else None
+
+    p7a = False
+    p7b = False
+    p7c = False
+
+    for pc in range(start, end - 12, 4):
+        foff = tx_foff + (pc - tx_vm)
+        i0, i1, i2 = struct.unpack_from("<3I", data, foff)
+
+        # 7a: cmp w0, w8 (0x6b08001f); mov w8, #0x33 (0x52800668); csel w24, w8, wzr, ne (0x1a9f1118)
+        if not p7a and i0 == 0x6B08001F and i1 == 0x52800668 and i2 == 0x1A9F1118:
+            data[foff : foff + 4] = struct.pack("<I", 0x6B00001F)  # cmp w0, w0 (Z=1)
+            print(f"[vpn_binpatch] [Patch 7a] {name} @ {hex(pc)} (cmp w0, w8 -> cmp w0, w0; skip ENETUNREACH)")
+            p7a = True
+
+        # 7b: bl _net_peer_interface; cmp w19, w0 (0x6b00027f); b.ne discard
+        if not p7b and (peer_if_vm is None or decode_bl_target(pc, i0) == peer_if_vm):
+            if i1 == 0x6B00027F:
+                bc = decode_bcond_target(pc + 8, i2)
+                if bc and bc[0] == 1:  # b.ne
+                    data[foff + 4 : foff + 8] = struct.pack("<I", 0x7100001F)  # cmp w0, #0
+                    data[foff + 8 : foff + 12] = struct.pack("<I", encode_arm64_bcond(pc + 8, 0, bc[1]))  # b.eq discard
+                    print(f"[vpn_binpatch] [Patch 7b] {name} @ {hex(pc + 4)} (cmp w19,w0; b.ne -> cmp w0,#0; b.eq {hex(bc[1])})")
+                    p7b = True
+
+        # 7c: ldr w8, [x25, #0x5c] (0xb9405f28); cmp w19, w8 (0x6b08027f); b.ne discard
+        if not p7c and i0 == 0xB9405F28 and i1 == 0x6B08027F:
+            bc = decode_bcond_target(pc + 8, i2)
+            if bc and bc[0] == 1:  # b.ne
+                data[foff + 8 : foff + 12] = ARM64_NOP
+                print(f"[vpn_binpatch] [Patch 7c] {name} @ {hex(pc + 8)} (connected UDP ifindex check) -> NOP")
+                p7c = True
+
+    if not (p7a and p7b and p7c):
+        raise SystemExit(f"[vpn_binpatch] ERROR: Patch 7 incomplete (7a={p7a}, 7b={p7b}, 7c={p7c})")
+    return True
 
 
 def patch_binary(bin_path: Path):
@@ -560,15 +609,14 @@ def patch_binary(bin_path: Path):
     patch_net_udp_output_pktinfo(data, tx_vm, tx_foff, net_funcs)
     patch_net_lan_address_allow_utun(data, tx_vm, tx_foff, cs_vm, cs_sz, cs_foff, all_funcs)
     patch_dm_net_ipconfig_prefer_utun(data, tx_vm, tx_foff, all_funcs)
+    patch_dm_net_recv_allow_utun_ifindex(data, tx_vm, tx_foff, all_funcs)
 
     bin_path.write_bytes(data)
-    print("[vpn_binpatch] Verified & wrote all v7.2 patches to DmIOS successfully!")
-
-    dump_bsd_socket_diagnostics(bin_path, all_funcs)
+    print("[vpn_binpatch] Verified & wrote all v8 patches to DmIOS successfully!")
 
 
 def main():
-    ap = argparse.ArgumentParser(description="Surgical ARM64 binary patch v7.2 (diag) for ZeroTier/VPN LDN")
+    ap = argparse.ArgumentParser(description="Surgical ARM64 binary patch v8 for ZeroTier/VPN LDN on existing IPA")
     ap.add_argument("--old-ipa", required=True, help="Path to existing EaSportsFc27.ipa")
     ap.add_argument("--out-ipa", required=True, help="Path to output patched .ipa")
     ap.add_argument("--entitlements", required=True, help="Path to ios_entitlements.plist")
