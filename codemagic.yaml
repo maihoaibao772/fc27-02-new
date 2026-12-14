@@ -1,6 +1,6 @@
 workflows:
-  patch-ipa-fast:
-    name: EA SPORTS FC 27 iOS Ultra-Fast VPN Patch (~2m, No RomFS, No Rebuild)
+  playonline-ipa-fast:
+    name: EA SPORTS FC 27 iOS PlayOnline (Server MiaoVN, ~2-3m, No RomFS)
     instance_type: mac_mini_m2
     max_build_duration: 15
     environment:
@@ -8,19 +8,11 @@ workflows:
         - fc27_secrets
       xcode: 27.0
     scripts:
-      - name: 1. Install gdown (10s)
+      - name: 1. Download Existing EaSportsFc27.ipa (Direct / Google Drive Fast Curl)
         script: |
           set -euo pipefail
-          python3 -m venv "$CM_BUILD_DIR/.venv"
-          source "$CM_BUILD_DIR/.venv/bin/activate"
-          pip install --no-cache-dir gdown
-
-      - name: 2. Download Existing EaSportsFc27.ipa Only (Google Drive / Direct)
-        script: |
-          set -euo pipefail
-          source "$CM_BUILD_DIR/.venv/bin/activate"
           if [ -z "${OLD_IPA_URL:-}" ]; then
-            echo "ERROR: Hãy đặt biến OLD_IPA_URL (link Google Drive chứa EaSportsFc27.ipa) trong fc27_secrets!"
+            echo "ERROR: Hãy đặt biến OLD_IPA_URL trong nhóm fc27_secrets!"
             exit 1
           fi
 
@@ -28,24 +20,83 @@ workflows:
           mkdir -p "$OLD_IPA_DIR"
           DST_IPA="$OLD_IPA_DIR/EaSportsFc27.ipa"
 
-          if [[ "$OLD_IPA_URL" == *"drive.google.com"* ]]; then
+          is_valid_ipa() {
+            python3 - "$1" << 'PYEOF'
+          import os, sys
+          p = sys.argv[1]
+          if not os.path.isfile(p) or os.path.getsize(p) < 50 * 1024 * 1024:
+              sys.exit(1)
+          with open(p, "rb") as f:
+              sys.exit(0 if f.read(4) == b"PK\x03\x04" else 1)
+          PYEOF
+          }
+
+          if [[ "$OLD_IPA_URL" == *"drive.google.com"* ]] || [[ "$OLD_IPA_URL" == *"drive.usercontent.google.com"* ]]; then
             GID=$(python3 -c 'import re,sys; u=sys.argv[1]; m=re.search(r"/file/d/([^/?#]+)|[?&]id=([^&#]+)", u); print((m.group(1) or m.group(2)) if m else "")' "$OLD_IPA_URL")
-            echo "Downloading EaSportsFc27.ipa from Google Drive (id=${GID:-fuzzy}) via gdown..."
-            if [ -n "$GID" ]; then
-              gdown --retries 5 "https://drive.google.com/uc?id=${GID}" -O "$DST_IPA"
-            else
-              gdown --retries 5 --fuzzy "$OLD_IPA_URL" -O "$DST_IPA"
+            if [ -z "$GID" ]; then
+              echo "ERROR: Không tách được Google Drive File ID từ OLD_IPA_URL!"
+              exit 1
+            fi
+            echo "Downloading EaSportsFc27.ipa from Google Drive (id=${GID})..."
+
+            # Method 1: Direct drive.usercontent.google.com with confirm=t (nhanh nhất, không qua gdown)
+            rm -f "$DST_IPA"
+            curl -fSL --http1.1 -A "Mozilla/5.0" \
+              "https://drive.usercontent.google.com/download?id=${GID}&export=download&confirm=t" \
+              -o "$DST_IPA" || true
+
+            # Method 2: Nếu Drive trả trang HTML có form uuid/confirm, tự động parse form rồi tải tiếp
+            if ! is_valid_ipa "$DST_IPA"; then
+              echo "Direct confirm=t returned non-IPA; checking confirmation form..."
+              python3 - "$GID" "$DST_IPA" << 'PYEOF'
+          import os, re, subprocess, sys, urllib.parse
+          gid, dst = sys.argv[1], sys.argv[2]
+          html = ""
+          if os.path.isfile(dst) and os.path.getsize(dst) < 2 * 1024 * 1024:
+              html = open(dst, "r", errors="replace").read()
+          if "accounts.google.com" in html or "ServiceLogin" in html:
+              print("DETECTED: File Google Drive vẫn đang để chế độ Bị hạn chế (bắt đăng nhập)!")
+              sys.exit(0)
+          if "Quota exceeded" in html or "too many users" in html.lower():
+              print("DETECTED: File Google Drive bị vượt giới hạn lượt tải 24h!")
+              sys.exit(0)
+          m_act = re.search(r'<form[^>]+action="([^"]+)"', html)
+          params = dict(re.findall(r'<input[^>]+type="hidden"[^>]+name="([^"]+)"[^>]+value="([^"]*)"', html))
+          if m_act and params:
+              url = m_act.group(1).replace("&amp;", "&")
+              qs = urllib.parse.urlencode(params)
+              full_url = f"{url}?{qs}" if "?" not in url else f"{url}&{qs}"
+              print("Found Drive confirm form, downloading real file...")
+              subprocess.run(["curl", "-fSL", "--http1.1", "-A", "Mozilla/5.0", full_url, "-o", dst], check=False)
+          PYEOF
+            fi
+
+            # Method 3: Fallback gdown
+            if ! is_valid_ipa "$DST_IPA"; then
+              echo "Falling back to gdown..."
+              python3 -m venv "$CM_BUILD_DIR/.venv"
+              source "$CM_BUILD_DIR/.venv/bin/activate"
+              pip install --no-cache-dir -q gdown
+              rm -f "$DST_IPA"
+              gdown --retries 3 --fuzzy "https://drive.google.com/file/d/${GID}/view?usp=sharing" -O "$DST_IPA" || true
             fi
           else
+            echo "Downloading EaSportsFc27.ipa from direct URL..."
             curl -fSL --http1.1 --retry 5 --retry-delay 5 "$OLD_IPA_URL" -o "$DST_IPA"
+          fi
+
+          if ! is_valid_ipa "$DST_IPA"; then
+            echo "ERROR: File tải về không phải IPA hợp lệ (file size: $(stat -f%z "$DST_IPA" 2>/dev/null || echo 0) bytes)."
+            head -c 400 "$DST_IPA" 2>/dev/null | tr '\n' ' ' || true
+            echo ""
+            exit 1
           fi
 
           ls -lh "$DST_IPA"
 
-      - name: 3. Surgical 4-Byte ARM64 VPN Unlock Patch & Repack IPA (~30s)
+      - name: 2. Compile MiaoOnline.dylib & Inject PlayOnline (Server MiaoVN) (~45s)
         script: |
           set -euo pipefail
-          source "$CM_BUILD_DIR/.venv/bin/activate"
 
           cat << 'EOF' > "$CM_BUILD_DIR/ios_entitlements.plist"
           <?xml version="1.0" encoding="UTF-8"?>
@@ -63,13 +114,14 @@ workflows:
           OUT_DIR="$CM_BUILD_DIR/final_out"
           mkdir -p "$OUT_DIR"
 
-          python3 "$CM_BUILD_DIR/scripts/miao_binary_patch_vpn.py" \
+          python3 "$CM_BUILD_DIR/scripts/miao_inject_online.py" \
             --old-ipa "$CM_BUILD_DIR/old_ipa_dl/EaSportsFc27.ipa" \
-            --out-ipa "$OUT_DIR/EaSportsFc27_VPN.ipa" \
+            --out-ipa "$OUT_DIR/EaSportsFc27_PlayOnline.ipa" \
+            --mm-src "$CM_BUILD_DIR/scripts/MiaoOnline.mm" \
             --entitlements "$CM_BUILD_DIR/ios_entitlements.plist" \
-            --work-dir "$CM_BUILD_DIR/binpatch_work"
+            --work-dir "$CM_BUILD_DIR/online_work"
 
-          ls -lh "$OUT_DIR/EaSportsFc27_VPN.ipa"
-          echo "READY: Tải EaSportsFc27_VPN.ipa trong Artifacts (giữ 100% ruột game, shader, Supabase, Việt hóa và romfs.img cũ)!"
+          ls -lh "$OUT_DIR/EaSportsFc27_PlayOnline.ipa"
+          echo "READY: Tải EaSportsFc27_PlayOnline.ipa trong Artifacts (giữ 100% Việt hóa, shader, Supabase và romfs.img cũ)!"
     artifacts:
-      - final_out/EaSportsFc27_VPN.ipa
+      - final_out/EaSportsFc27_PlayOnline.ipa
